@@ -2,9 +2,9 @@
 //!
 //! This module renders the footer help bar with centered keybinding hints.
 
+use crate::ui::helpers::position_cursor;
 use crate::ui::theme::Theme;
 use crate::ui::viewmodel::FooterInfo;
-use crate::ui::helpers::position_cursor;
 
 /// Renders the footer help bar at the specified row.
 ///

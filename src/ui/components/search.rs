@@ -3,9 +3,9 @@
 //! This module renders the search input box with a bordered frame and query
 //! text display.
 
+use crate::ui::helpers::position_cursor;
 use crate::ui::theme::Theme;
 use crate::ui::viewmodel::SearchBarInfo;
-use crate::ui::helpers::position_cursor;
 
 /// Horizontal margin for the search box (spaces on left and right).
 const SEARCH_BOX_MARGIN: usize = 5;
@@ -55,6 +55,9 @@ const SEARCH_BOX_MARGIN: usize = 5;
 /// let theme = Theme::default();
 /// let next_row = render_search_bar(1, &search, &theme, 80);
 /// ```
+/// Fixed prefix shown before the query inside the box.
+const SEARCH_PREFIX: &str = " Search: ";
+
 pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols: usize) -> usize {
     let box_width = cols.saturating_sub(SEARCH_BOX_MARGIN * 2);
     let inner_width = box_width.saturating_sub(2);
@@ -65,8 +68,9 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     print!("┌{}┐", "─".repeat(inner_width));
     print!("{}", Theme::reset());
 
-    let search_text = format!(" Search: {}", search.query);
-    let padding = inner_width.saturating_sub(search_text.len());
+    let search_text = format!("{SEARCH_PREFIX}{}", search.query);
+    let text_len = search_text.chars().count();
+    let padding = inner_width.saturating_sub(text_len);
 
     position_cursor(row + 1, 1);
     print!("{}", " ".repeat(SEARCH_BOX_MARGIN));
@@ -79,6 +83,8 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     print!("│");
     print!("{}", Theme::reset());
 
+    render_cursor(row + 1, search, inner_width);
+
     position_cursor(row + 2, 1);
     print!("{}", " ".repeat(SEARCH_BOX_MARGIN));
     print!("{}", Theme::fg(&theme.colors.search_bar_border));
@@ -86,4 +92,43 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     print!("{}", Theme::reset());
 
     row + 3
+}
+
+/// Overlays the editor cursor (and any visual selection) on the already-drawn
+/// query line.
+///
+/// In visual mode the whole selected span is reverse-highlighted. Otherwise a
+/// single cursor cell is drawn: a reverse-video block in normal/replace mode,
+/// or a thin vertical bar (`▏`) for the insert-mode caret.
+fn render_cursor(row: usize, search: &SearchBarInfo, inner_width: usize) {
+    // First content column inside the box: MARGIN spaces, then the "│" border.
+    let content_start = SEARCH_BOX_MARGIN + 2; // 1-indexed column of the first inner cell
+    let prefix_len = SEARCH_PREFIX.chars().count();
+
+    if let Some((start, end)) = search.selection {
+        for idx in start..=end {
+            let cell = prefix_len + idx;
+            if cell >= inner_width {
+                break;
+            }
+            let ch = search.query.chars().nth(idx).unwrap_or(' ');
+            position_cursor(row, content_start + cell);
+            print!("\u{1b}[7m{ch}\u{1b}[0m");
+        }
+        return;
+    }
+
+    let cell = prefix_len + search.cursor;
+    if cell >= inner_width {
+        return; // cursor scrolled past the visible box; skip overlay
+    }
+    position_cursor(row, content_start + cell);
+
+    if search.block_cursor {
+        let ch = search.query.chars().nth(search.cursor).unwrap_or(' ');
+        print!("\u{1b}[7m{ch}\u{1b}[0m");
+    } else {
+        // Insert-mode caret: a thin vertical bar sitting before the next char.
+        print!("\u{258f}");
+    }
 }

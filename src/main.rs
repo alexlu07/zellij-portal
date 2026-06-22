@@ -83,7 +83,7 @@ use zessionizer::worker::{WorkerMessage, WorkerResponse, ZessionizerWorker};
 use zessionizer::{
     handle_event,
     infrastructure::{expand_to_host_path, from_host_path, layout, layout::BUILTIN_LAYOUT},
-    Action, Config, Event, InputMode,
+    Action, Config, Event, KeyCode, KeyPress,
 };
 
 // Register plugin and worker with Zellij
@@ -240,7 +240,7 @@ impl ZellijPlugin for State {
         tracing::debug!(event = %event_name, "processing event");
 
         let our_event = match event {
-            zellij_tile::prelude::Event::Key(ref key) => match self.map_key_event(key) {
+            zellij_tile::prelude::Event::Key(ref key) => match Self::map_key_event(key) {
                 Some(event) => event,
                 None => return false,
             },
@@ -371,43 +371,29 @@ impl State {
         }
     }
 
-    /// Maps keyboard events to application events.
-    fn map_key_event(&self, key: &KeyWithModifier) -> Option<Event> {
+    /// Maps a Zellij key event to a normalized [`KeyPress`] wrapped in
+    /// [`Event::Key`].
+    ///
+    /// All mode-dependent interpretation now lives in the search-bar editor;
+    /// this is a pure translation from Zellij's key vocabulary to ours. Keys we
+    /// don't model (function keys, etc.) are dropped.
+    fn map_key_event(key: &KeyWithModifier) -> Option<Event> {
         tracing::debug!(bare_key = ?key.bare_key, "key event");
 
-        if key.bare_key == BareKey::Char('n') && key.has_modifiers(&[KeyModifier::Ctrl]) {
-            return Some(Event::KeyDown);
-        }
-        if key.bare_key == BareKey::Char('p') && key.has_modifiers(&[KeyModifier::Ctrl]) {
-            return Some(Event::KeyUp);
-        }
-
-        Some(match key.bare_key {
-            BareKey::Down | BareKey::Char('j') => match self.app.input_mode {
-                InputMode::Search(_) => Event::Char('j'),
-                InputMode::Normal => Event::KeyDown,
-            },
-            BareKey::Up | BareKey::Char('k') => match self.app.input_mode {
-                InputMode::Search(_) => Event::Char('k'),
-                InputMode::Normal => Event::KeyUp,
-            },
-            BareKey::Esc => match self.app.input_mode {
-                InputMode::Search(_) => Event::ExitSearch,
-                InputMode::Normal => Event::Escape,
-            },
-            BareKey::Char('q') if self.app.input_mode == InputMode::Normal => Event::CloseFocus,
-            BareKey::Char('K') => Event::KillSession,
-            BareKey::Enter => Event::SelectProject,
-            BareKey::Char('/') => match self.app.input_mode {
-                InputMode::Normal => Event::SearchMode,
-                InputMode::Search(_) => Event::FocusSearchBar,
-            },
-            BareKey::Char('n') if self.app.input_mode == InputMode::Normal => Event::ShowProjects,
-            BareKey::Char('s') if self.app.input_mode == InputMode::Normal => Event::ShowSessions,
-            BareKey::Backspace => Event::Backspace,
-            BareKey::Char(c) => Event::Char(c),
+        let ctrl = key.has_modifiers(&[KeyModifier::Ctrl]);
+        let code = match key.bare_key {
+            BareKey::Char(c) => KeyCode::Char(c),
+            BareKey::Enter => KeyCode::Enter,
+            BareKey::Backspace => KeyCode::Backspace,
+            BareKey::Esc => KeyCode::Esc,
+            BareKey::Up => KeyCode::Up,
+            BareKey::Down => KeyCode::Down,
+            BareKey::Left => KeyCode::Left,
+            BareKey::Right => KeyCode::Right,
             _ => return None,
-        })
+        };
+
+        Some(Event::Key(KeyPress { code, ctrl }))
     }
 
     /// Handles permission request results.
@@ -467,7 +453,12 @@ impl State {
     /// form before handing them to the handler so downstream `~/`-aware
     /// helpers (`to_sandbox_path`, layout/worktree filesystem checks) work
     /// uniformly.
-    fn map_command_result_event(&self, exit_code: Option<i32>, stdout: Vec<u8>, stderr: Vec<u8>) -> Event {
+    fn map_command_result_event(
+        &self,
+        exit_code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    ) -> Event {
         tracing::debug!(exit_code = ?exit_code, "run command result event");
 
         if exit_code == Some(0) {
@@ -562,8 +553,13 @@ impl State {
     fn execute_action(&self, action: &Action) {
         match action {
             Action::CloseFocus => {
-                tracing::debug!("closing plugin focus");
-                hide_self();
+                // `close_self()` (not `hide_self()`) so the plugin instance is
+                // actually destroyed. `LaunchOrFocusPlugin` then launches a
+                // fresh instance on the next open instead of re-showing a warm,
+                // stale one -- the only reliable way to start each open on a
+                // clean Sessions screen.
+                tracing::debug!("closing plugin");
+                close_self();
             }
             // `switch_session_with_layout` covers both create and switch:
             // for a not-yet-running session it spawns one with the resolved
@@ -573,8 +569,7 @@ impl State {
             | Action::CreateSession { ref name, ref path } => {
                 let lossy = path.to_string_lossy();
                 let host_path = expand_to_host_path(&lossy, &self.host_home);
-                let resolved =
-                    layout::resolve_for(&lossy, self.default_project_layout.as_deref());
+                let resolved = layout::resolve_for(&lossy, self.default_project_layout.as_deref());
                 tracing::debug!(
                     session = %name,
                     stored_path = ?path,
@@ -588,7 +583,8 @@ impl State {
 
                 let layout_info = resolve_layout_info(resolved.as_deref(), &self.host_home);
                 switch_session_with_layout(Some(name), layout_info, Some(host_path));
-                hide_self();
+                // Close (not hide) so reopening in any session starts fresh.
+                close_self();
             }
             Action::KillSession { ref name } => {
                 tracing::debug!(session = %name, "killing session");

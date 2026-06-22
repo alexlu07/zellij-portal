@@ -112,9 +112,22 @@ pub struct EmptyState {
 
 /// Search bar display information.
 ///
-/// Contains the current search query for rendering the search input box.
+/// Contains the current search query plus the editor cursor position and shape
+/// for rendering the persistent vim search input box.
 #[derive(Debug, Clone)]
 pub struct SearchBarInfo {
     /// Current search query text.
     pub query: String,
+
+    /// Cursor position as a char index into `query` (may equal `query.len()`
+    /// in insert mode, where the cursor sits past the last character).
+    pub cursor: usize,
+
+    /// Whether to draw a block cursor (normal/visual/replace) vs. a thin
+    /// insert-mode line cursor.
+    pub block_cursor: bool,
+
+    /// Inclusive `(start, end)` char range to highlight when a visual-mode
+    /// selection is active.
+    pub selection: Option<(usize, usize)>,
 }

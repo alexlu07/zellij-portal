@@ -22,6 +22,10 @@ exclude = [
 [lib]
 name = "zessionizer"
 path = "src/lib.rs"
+# The `///` examples throughout the crate are illustrative and use in-crate
+# `crate::` paths, which cannot compile as standalone doctests. Disable doctest
+# collection so `cargo test` exercises the real unit/integration tests.
+doctest = false
 
 [[bin]]
 name = "zessionizer"

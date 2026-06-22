@@ -33,11 +33,13 @@
 //! ```
 
 pub mod actions;
+pub mod editor;
 pub mod handler;
 pub mod modes;
 pub mod state;
 
 pub use actions::Action;
+pub use editor::{EditorMode, KeyCode, KeyPress, LineEditor};
 pub use handler::{handle_event, Event};
-pub use modes::{InputMode, SearchFocus, ViewMode};
+pub use modes::Screen;
 pub use state::AppState;

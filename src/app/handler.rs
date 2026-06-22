@@ -2,37 +2,19 @@
 //!
 //! This module implements the core event handler that processes user input,
 //! system events, and worker responses, translating them into state changes
-//! and action sequences. It serves as the primary control flow coordinator
-//! for the application.
+//! and action sequences.
 //!
-//! # Architecture
+//! # Key handling
 //!
-//! The handler follows a unidirectional data flow pattern:
-//! 1. Events arrive from the plugin runtime or worker thread
-//! 2. [`handle_event`] pattern-matches the event type
-//! 3. State mutations occur via `AppState` methods
-//! 4. Actions are collected and returned for execution
-//!
-//! # Event Types
-//!
-//! Events fall into several categories:
-//! - **Navigation**: `KeyDown`, `KeyUp`, `SelectProject`
-//! - **Input**: `Char`, `Backspace`, `Escape`
-//! - **Mode Switching**: `SearchMode`, `ShowProjects`, `ShowSessions`
-//! - **System**: `SessionUpdate`, `ProjectsScanned`, `PermissionsResult`
-//! - **Worker**: `WorkerResponse` with typed message variants
-//!
-//! # Example
-//!
-//! ```rust
-//! use crate::app::{AppState, handler::{Event, handle_event}};
-//! use crate::ui::theme::Theme;
-//!
-//! let mut state = AppState::new(vec![], Theme::default());
-//! let actions = handle_event(&mut state, &Event::KeyDown)?;
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
+//! Keyboard input arrives as a single [`Event::Key`] carrying a normalized
+//! [`KeyPress`]. The key is delegated to the persistent search-bar
+//! [`LineEditor`](crate::app::editor::LineEditor), which reports back an
+//! [`EditorOutcome`] describing whether it consumed the key as a text edit or
+//! delegated it (list navigation, selection, close, screen command). The
+//! handler turns that outcome into state mutations and [`Action`]s.
 
+use crate::app::editor::{Dir, EditorOutcome, KeyPress, ListCmd};
+use crate::app::modes::Screen;
 use crate::app::{Action, AppState};
 use crate::domain::error::Result;
 use crate::infrastructure::from_sandbox_path;
@@ -42,46 +24,12 @@ use std::path::{Path, PathBuf};
 use zellij_tile::prelude::PermissionType;
 
 /// Events triggered by user input, system changes, or worker responses.
-///
-/// Each event represents a discrete occurrence that may cause state changes
-/// and action emissions. The event handler processes these sequentially,
-/// ensuring deterministic state transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// Moves selection cursor down by one position (wraps to top).
-    KeyDown,
-    /// Moves selection cursor up by one position (wraps to bottom).
-    KeyUp,
-    /// Closes the floating pane and hides the plugin UI.
-    CloseFocus,
-    /// Selects the currently highlighted project (creates or switches session).
-    SelectProject,
-    /// Kills the currently selected session (Sessions view only).
-    KillSession,
-    /// Enters search mode with typing focus.
-    SearchMode,
-    /// Focuses the search input field (from navigating mode).
-    FocusSearchBar,
-    /// Focuses the search results list (from typing mode).
-    FocusResults,
-    /// Exits search mode and clears the query.
-    ExitSearch,
-    /// Appends a character to the search query.
-    Char(char),
-    /// Removes the last character from the search query.
-    Backspace,
-    /// Clears search query and returns to normal mode.
-    Escape,
-
-    /// Switches view to show projects without active sessions.
-    ShowProjects,
-    /// Switches view to show projects with active sessions.
-    ShowSessions,
+    /// A keypress, delegated to the search-bar editor.
+    Key(KeyPress),
 
     /// Updates the set of active Zellij sessions.
-    ///
-    /// Triggered by periodic polling or session lifecycle events. Causes
-    /// project list re-filtering and storage synchronization if changes detected.
     SessionUpdate {
         /// Current set of active session names.
         active_sessions: HashSet<String>,
@@ -89,238 +37,44 @@ pub enum Event {
         current_session: Option<String>,
     },
 
-    /// Reports discovered project directories from filesystem scan.
-    ///
-    /// Triggered after scanning completes. Causes batch project addition
-    /// via worker if new directories are found.
+    /// Reports discovered project directories from a filesystem scan.
     ProjectsScanned {
-        /// Paths to marker files (`.git` directories or `.zessionizer` files)
-        /// that identify project directories.
+        /// Paths to marker files (`.git` directories or `.zessionizer` files).
         git_directories: Vec<String>,
     },
 
     /// Reports filesystem scan failure.
-    ///
-    /// Logged but does not affect application state. User can retry scan
-    /// by reopening the plugin.
     ScanFailed {
         /// Error message describing the failure.
         error: String,
     },
 
-    /// Reports granted Zellij permissions after permission request.
-    ///
-    /// Currently unused but reserved for future permission-dependent features.
+    /// Reports granted Zellij permissions after a permission request.
     PermissionsResult {
         /// Permissions granted by the user.
         granted: Vec<PermissionType>,
     },
 
     /// Wraps a response from the background worker thread.
-    ///
-    /// Processed by matching on the inner [`WorkerResponse`] variant. May
-    /// cause project list updates, state changes, or error handling.
     WorkerResponse(WorkerResponse),
 }
 
 /// Processes an event, mutates application state, and returns actions to execute.
 ///
-/// This is the primary event handler that coordinates all state transitions and
-/// side effects. It pattern-matches on event types, calls state mutation methods,
-/// and collects actions to be executed by the plugin runtime.
-///
-/// # Parameters
-///
-/// * `state` - Mutable reference to application state
-/// * `event` - Event to process
-///
 /// # Returns
 ///
-/// A vector of actions to execute in sequence. May be empty if the event
-/// requires no side effects (e.g., no project selected, state unchanged).
+/// `(should_render, actions)` -- whether the UI should re-render, and the side
+/// effects to run.
 ///
 /// # Errors
 ///
 /// Returns errors from state mutation methods or worker communication failures.
-///
-/// # Tracing
-///
-/// Each call creates an info-level span with the event type for debugging.
-///
-/// # Example
-///
-/// ```rust
-/// use crate::app::{AppState, handler::{Event, handle_event}};
-/// use crate::ui::theme::Theme;
-///
-/// let mut state = AppState::new(vec![], Theme::default());
-/// let actions = handle_event(&mut state, &Event::KeyDown)?;
-/// assert_eq!(actions.len(), 1); // Render action
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Action>)> {
     let _span = tracing::debug_span!("handle_event", event_type = ?event).entered();
 
     match event {
-        Event::KeyDown => {
-            state.move_selection_down();
-            Ok((true, vec![]))
-        }
-        Event::KeyUp => {
-            state.move_selection_up();
-            Ok((true, vec![]))
-        }
-        Event::CloseFocus => Ok((false, vec![Action::CloseFocus])),
-        Event::SelectProject => {
-            use super::modes::InputMode;
-
-            let Some(project) = state.selected_project() else {
-                tracing::debug!("no project selected");
-                if matches!(state.input_mode, InputMode::Search(_)) {
-                    tracing::debug!("exiting search mode (no selection)");
-                    state.input_mode = InputMode::Normal;
-                    state.search_query = String::new();
-                    state.apply_search_filter();
-                    return Ok((true, vec![]));
-                }
-                return Ok((false, vec![]));
-            };
-
-            tracing::debug!(
-                project_name = %project.name,
-                project_path = %project.path,
-                has_active_session = state.active_sessions.contains(&project.name),
-                "project selected"
-            );
-
-            let mut actions = vec![];
-
-            let project_name = project.name.clone();
-            let project_path = project.path.clone();
-
-            state
-                .session_paths
-                .insert(project_name.clone(), project_path.clone());
-
-            if state.active_sessions.contains(&project_name) {
-                tracing::debug!(session_name = %project_name, "switching to existing session");
-                actions.push(Action::SwitchSession {
-                    name: project_name,
-                    path: PathBuf::from(project_path),
-                });
-            } else {
-                tracing::debug!(session_name = %project_name, "creating new session");
-                actions.push(Action::CreateSession {
-                    name: project_name,
-                    path: PathBuf::from(project_path),
-                });
-            }
-
-            Ok((false, actions))
-        }
-        Event::SearchMode => {
-            use super::modes::{InputMode, SearchFocus};
-            tracing::debug!("entering search mode");
-            state.input_mode = InputMode::Search(SearchFocus::Typing);
-            state.search_query = String::new();
-            Ok((true, vec![]))
-        }
-        Event::FocusSearchBar => {
-            use super::modes::{InputMode, SearchFocus};
-            state.input_mode = InputMode::Search(SearchFocus::Typing);
-            Ok((true, vec![]))
-        }
-        Event::FocusResults => {
-            use super::modes::{InputMode, SearchFocus};
-
-            if state.search_query.is_empty() {
-                state.input_mode = InputMode::Normal;
-                state.apply_search_filter();
-                return Ok((true, vec![]));
-            }
-
-            state.input_mode = InputMode::Search(SearchFocus::Navigating);
-            Ok((true, vec![]))
-        }
-        Event::ExitSearch => {
-            use super::modes::InputMode;
-            tracing::debug!(query = %state.search_query, "exiting search mode");
-            state.input_mode = InputMode::Normal;
-            state.search_query = String::new();
-            state.apply_search_filter();
-            Ok((true, vec![]))
-        }
-        Event::Char(c) => {
-            use super::modes::InputMode;
-
-            if !matches!(state.input_mode, InputMode::Search(_)) {
-                return Ok((false, vec![]));
-            }
-
-            state.search_query.push(*c);
-
-            tracing::trace!(query = %state.search_query, char = %c, "search query updated");
-
-            state.apply_search_filter();
-
-            Ok((true, vec![]))
-        }
-        Event::Backspace => {
-            use super::modes::InputMode;
-            if !matches!(state.input_mode, InputMode::Search(_)) {
-                return Ok((false, vec![]));
-            }
-
-            state.search_query.pop();
-
-            state.apply_search_filter();
-
-            Ok((true, vec![]))
-        }
-        Event::Escape => {
-            use super::modes::InputMode;
-            state.input_mode = InputMode::Normal;
-
-            state.search_query = String::new();
-
-            state.apply_search_filter();
-
-            Ok((true, vec![]))
-        }
-        Event::ShowProjects => {
-            use super::modes::ViewMode;
-            state.view_mode = ViewMode::ProjectsWithoutSessions;
-            state.apply_search_filter();
-            Ok((true, vec![]))
-        }
-        Event::ShowSessions => {
-            use super::modes::ViewMode;
-            state.view_mode = ViewMode::Sessions;
-            state.apply_search_filter();
-            Ok((true, vec![]))
-        }
-        Event::KillSession => {
-            use super::modes::ViewMode;
-
-            if state.view_mode != ViewMode::Sessions {
-                return Ok((false, vec![]));
-            }
-
-            let Some(name) = state.selected_project().map(|p| p.name.clone()) else {
-                tracing::debug!("no session selected to kill");
-                return Ok((false, vec![]));
-            };
-
-            tracing::debug!(session_name = %name, "killing session");
-            // Drop the path record now -- a future poll's `retain` would do
-            // the same, but a stale entry between here and the next
-            // `SessionUpdate` would mismatch any same-named project the
-            // user opens in that window.
-            state.session_paths.remove(&name);
-
-            Ok((false, vec![Action::KillSession { name }]))
-        }
+        Event::Key(key) => route_key(state, *key),
         Event::SessionUpdate {
             active_sessions,
             current_session,
@@ -344,9 +98,8 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
                 state.active_sessions.clone_from(active_sessions);
                 state.current_session.clone_from(current_session);
                 // Drop path records for sessions Zellij no longer reports as
-                // alive, so a future open of an unrelated project that
-                // happens to reuse the same name doesn't inherit a stale
-                // path-mismatch from a dead session.
+                // alive, so a future open of an unrelated project that reuses
+                // the same name doesn't inherit a stale path-mismatch.
                 state
                     .session_paths
                     .retain(|name, _| active_sessions.contains(name));
@@ -371,11 +124,8 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
 
             // Strip the marker suffix (`/.git` or `/.zessionizer`) and convert
             // the in-sandbox `/host/...` form back to the user-visible `~/...`
-            // form. Two markers in the same project (e.g. a repo that also has
-            // a `.zessionizer` file) collapse to a single entry via dedup, and
-            // a project nested inside another (e.g. a Git submodule whose own
-            // `.git` was matched) is dropped in favor of its outermost
-            // ancestor.
+            // form. Duplicate markers collapse via dedup, and a project nested
+            // inside another is dropped in favor of its outermost ancestor.
             let mut candidates: Vec<(String, String)> = Vec::with_capacity(git_directories.len());
             let mut seen: HashSet<String> = HashSet::new();
 
@@ -401,13 +151,15 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
                 candidates.push((project_path, project_name));
             }
 
-            // Sort shortest-first so any accepted entry is a candidate
-            // ancestor for the longer paths that follow.
+            // Sort shortest-first so any accepted entry is a candidate ancestor
+            // for the longer paths that follow.
             candidates.sort_by_key(|(p, _)| p.len());
 
             let mut projects: Vec<(String, String)> = Vec::with_capacity(candidates.len());
             for (project_path, project_name) in candidates {
-                let nested = projects.iter().any(|(parent, _)| is_descendant(&project_path, parent));
+                let nested = projects
+                    .iter()
+                    .any(|(parent, _)| is_descendant(&project_path, parent));
                 if nested {
                     tracing::debug!(
                         project_path = %project_path,
@@ -442,59 +194,193 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
             Ok((false, vec![]))
         }
         Event::PermissionsResult { granted: _ } => Ok((false, vec![])),
-        Event::WorkerResponse(response) => match response {
-            WorkerResponse::ProjectsLoaded { projects } => {
-                if &state.projects == projects {
-                    tracing::debug!("projects unchanged, skipping render");
-                    Ok((false, vec![]))
-                } else {
-                    let old_filtered = state.filtered_projects.clone();
-                    state.projects.clone_from(projects);
-                    state.apply_search_filter();
+        Event::WorkerResponse(response) => handle_worker_response(state, response),
+    }
+}
 
-                    if state.filtered_projects == old_filtered {
-                        tracing::debug!(
-                            "filtered projects unchanged after reload, skipping render"
-                        );
-                        Ok((false, vec![]))
-                    } else {
-                        Ok((true, vec![]))
-                    }
-                }
+/// Routes a keypress through the search-bar editor and acts on the outcome.
+fn route_key(state: &mut AppState, key: KeyPress) -> Result<(bool, Vec<Action>)> {
+    let outcome = state.editor.handle_key(key);
+    match outcome {
+        EditorOutcome::Consumed { text_changed } => {
+            if text_changed {
+                state.apply_search_filter();
+                state.reset_selection();
             }
-            WorkerResponse::FrecencyUpdated { path: _ }
-            | WorkerResponse::SessionsSynced { count: _ } => Ok((false, vec![])),
-            WorkerResponse::ProjectsBatchAdded { count, projects } => {
-                tracing::debug!(count = count, "projects batch added successfully");
-                if &state.projects == projects {
-                    tracing::debug!("projects unchanged after batch add, skipping render");
-                    Ok((false, vec![]))
-                } else {
-                    let old_filtered = state.filtered_projects.clone();
-                    state.projects.clone_from(projects);
-                    state.apply_search_filter();
-
-                    if state.filtered_projects == old_filtered {
-                        tracing::debug!(
-                            "filtered projects unchanged after batch add, skipping render"
-                        );
-                        Ok((false, vec![]))
-                    } else {
-                        Ok((true, vec![]))
-                    }
-                }
-            }
-            WorkerResponse::Error { message } => {
-                tracing::error!("Worker error: {}", message);
+            Ok((true, vec![]))
+        }
+        // Noop and (for now) the rename command both do nothing; rename lands
+        // in B4.
+        EditorOutcome::Noop | EditorOutcome::ListCommand(ListCmd::RenameCurrent) => {
+            Ok((false, vec![]))
+        }
+        EditorOutcome::ListNav(Dir::Down) => {
+            state.move_selection_down();
+            Ok((true, vec![]))
+        }
+        EditorOutcome::ListNav(Dir::Up) => {
+            state.move_selection_up();
+            Ok((true, vec![]))
+        }
+        EditorOutcome::Select => do_select(state),
+        EditorOutcome::Close => Ok((false, vec![close_plugin(state)])),
+        EditorOutcome::Escape => match state.screen {
+            // On the launch screen, Esc-in-normal closes the plugin.
+            Screen::Sessions => Ok((false, vec![close_plugin(state)])),
+            // In the picker, Esc-in-normal pops back to the sessions screen,
+            // staying in normal mode (we got here from normal).
+            Screen::Picker => {
+                switch_screen(state, Screen::Sessions, EditorStart::Normal);
                 Ok((true, vec![]))
             }
         },
+        EditorOutcome::ListCommand(ListCmd::NewPicker) => {
+            // Already on the picker: don't restart it (would wipe the query).
+            if state.screen == Screen::Picker {
+                Ok((false, vec![]))
+            } else {
+                // Drop into insert so you can type a filter immediately.
+                switch_screen(state, Screen::Picker, EditorStart::Insert);
+                Ok((true, vec![]))
+            }
+        }
+        EditorOutcome::ListCommand(ListCmd::Kill) => do_kill(state),
+    }
+}
+
+/// Resets the view, then returns the close action.
+///
+/// The plugin is kept warm (hidden, not destroyed) between opens, and
+/// `LaunchOrFocusPlugin` focus doesn't reliably emit a visibility event, so we
+/// reset *before* hiding -- the hidden instance then already holds a fresh
+/// launch state for the next open.
+fn close_plugin(state: &mut AppState) -> Action {
+    state.reset_view();
+    Action::CloseFocus
+}
+
+/// Which editor mode to land in after a screen switch.
+#[derive(Clone, Copy)]
+enum EditorStart {
+    Insert,
+    Normal,
+}
+
+/// Switches to `screen`, clearing the search bar to an empty editor in the
+/// requested mode and re-filtering for the new screen.
+fn switch_screen(state: &mut AppState, screen: Screen, start: EditorStart) {
+    state.screen = screen;
+    match start {
+        EditorStart::Insert => state.editor.reset(),
+        EditorStart::Normal => state.editor.reset_normal(),
+    }
+    state.apply_search_filter();
+    state.reset_selection();
+}
+
+/// Selects the highlighted project: switch to its session if one exists, else
+/// create a new one. Records the session->path mapping for disambiguation.
+///
+/// Returns `Result` for uniformity with the rest of the `handle_event` family
+/// (future variants may fail).
+#[allow(clippy::unnecessary_wraps)]
+fn do_select(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
+    let Some(project) = state.selected_project() else {
+        tracing::debug!("no project selected");
+        return Ok((false, vec![]));
+    };
+
+    let project_name = project.name.clone();
+    let project_path = project.path.clone();
+
+    tracing::debug!(
+        project_name = %project_name,
+        project_path = %project_path,
+        has_active_session = state.active_sessions.contains(&project_name),
+        "project selected"
+    );
+
+    state
+        .session_paths
+        .insert(project_name.clone(), project_path.clone());
+
+    let action = if state.active_sessions.contains(&project_name) {
+        tracing::debug!(session_name = %project_name, "switching to existing session");
+        Action::SwitchSession {
+            name: project_name,
+            path: PathBuf::from(project_path),
+        }
+    } else {
+        tracing::debug!(session_name = %project_name, "creating new session");
+        Action::CreateSession {
+            name: project_name,
+            path: PathBuf::from(project_path),
+        }
+    };
+
+    // Switching/creating hides the plugin; reset so the warm instance reopens
+    // on a fresh launch state.
+    state.reset_view();
+
+    Ok((false, vec![action]))
+}
+
+/// Kills the highlighted session (Sessions screen only).
+#[allow(clippy::unnecessary_wraps)]
+fn do_kill(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
+    if state.screen != Screen::Sessions {
+        return Ok((false, vec![]));
+    }
+
+    let Some(name) = state.selected_project().map(|p| p.name.clone()) else {
+        tracing::debug!("no session selected to kill");
+        return Ok((false, vec![]));
+    };
+
+    tracing::debug!(session_name = %name, "killing session");
+    // Drop the path record now so a same-named project opened before the next
+    // SessionUpdate poll doesn't mismatch.
+    state.session_paths.remove(&name);
+
+    Ok((false, vec![Action::KillSession { name }]))
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn handle_worker_response(
+    state: &mut AppState,
+    response: &WorkerResponse,
+) -> Result<(bool, Vec<Action>)> {
+    match response {
+        WorkerResponse::ProjectsLoaded { projects }
+        | WorkerResponse::ProjectsBatchAdded { projects, .. } => {
+            if &state.projects == projects {
+                tracing::debug!("projects unchanged, skipping render");
+                Ok((false, vec![]))
+            } else {
+                let old_filtered = state.filtered_projects.clone();
+                state.projects.clone_from(projects);
+                state.apply_search_filter();
+
+                if state.filtered_projects == old_filtered {
+                    tracing::debug!("filtered projects unchanged after reload, skipping render");
+                    Ok((false, vec![]))
+                } else {
+                    Ok((true, vec![]))
+                }
+            }
+        }
+        WorkerResponse::FrecencyUpdated { path: _ }
+        | WorkerResponse::SessionsSynced { count: _ } => Ok((false, vec![])),
+        WorkerResponse::Error { message } => {
+            tracing::error!("Worker error: {}", message);
+            Ok((true, vec![]))
+        }
     }
 }
 
 /// Returns `true` if `candidate` sits inside `parent` (and isn't `parent`
-/// itself). `Path::starts_with` matches whole components, so `~/a/foo` is
-/// not falsely treated as a descendant of `~/a/foobar`.
+/// itself). `Path::starts_with` matches whole components, so `~/a/foo` is not
+/// falsely treated as a descendant of `~/a/foobar`.
 fn is_descendant(candidate: &str, parent: &str) -> bool {
     let parent_path = Path::new(parent.trim_end_matches('/'));
     let candidate_path = Path::new(candidate);
@@ -504,7 +390,8 @@ fn is_descendant(candidate: &str, parent: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::modes::ViewMode;
+    use crate::app::editor::{EditorMode, KeyCode, KeyPress};
+    use crate::app::modes::Screen;
     use crate::domain::Project;
     use crate::ui::theme::Theme;
     use crate::worker::WorkerMessage;
@@ -532,9 +419,11 @@ mod tests {
         Project::new(path.to_string(), "demo".to_string())
     }
 
-    fn state_with_project(path: &str) -> AppState {
+    /// A state with a single project on the Picker screen (no active session),
+    /// so the project is visible and selectable for create-session tests.
+    fn picker_state_with_project(path: &str) -> AppState {
         let mut state = AppState::new(vec![project_at(path)], Theme::default());
-        state.view_mode = ViewMode::ProjectsWithoutSessions;
+        state.screen = Screen::Picker;
         state.apply_search_filter();
         state
     }
@@ -556,10 +445,7 @@ mod tests {
     #[test]
     fn projects_scanned_dedups_repos_with_both_markers() {
         let mut state = empty_state();
-        let event = scan_event(&[
-            "/host/Projects/foo/.git",
-            "/host/Projects/foo/.zessionizer",
-        ]);
+        let event = scan_event(&["/host/Projects/foo/.git", "/host/Projects/foo/.zessionizer"]);
 
         let (_, actions) = handle_event(&mut state, &event).unwrap();
         let projects = extract_batch(&actions);
@@ -584,15 +470,8 @@ mod tests {
 
     #[test]
     fn projects_scanned_drops_nested_submodule_in_favor_of_parent() {
-        // `find` returns both the outer repo's `.git` and a submodule's
-        // `.git` deep inside it. Only the outer repo should be surfaced;
-        // the nested entry would create a phantom row that collides with
-        // any unrelated standalone checkout sharing the same basename.
         let mut state = empty_state();
-        let event = scan_event(&[
-            "/host/parent/outer/.git",
-            "/host/parent/outer/inner/.git",
-        ]);
+        let event = scan_event(&["/host/parent/outer/.git", "/host/parent/outer/inner/.git"]);
 
         let (_, actions) = handle_event(&mut state, &event).unwrap();
         let projects = extract_batch(&actions);
@@ -603,14 +482,8 @@ mod tests {
 
     #[test]
     fn projects_scanned_does_not_drop_unrelated_paths_with_shared_prefix() {
-        // `~/parent/foo` must not be treated as a descendant of
-        // `~/parent/foobar` -- the prefix coincides at a non-boundary
-        // character.
         let mut state = empty_state();
-        let event = scan_event(&[
-            "/host/parent/foobar/.git",
-            "/host/parent/foo/.git",
-        ]);
+        let event = scan_event(&["/host/parent/foobar/.git", "/host/parent/foo/.git"]);
 
         let (_, actions) = handle_event(&mut state, &event).unwrap();
         let projects = extract_batch(&actions);
@@ -631,39 +504,33 @@ mod tests {
     }
 
     #[test]
-    fn select_project_opens_session_when_no_worktrees_dir() {
+    fn select_creates_session_on_picker_screen() {
         let dir = TempDir::new().unwrap();
-        let mut state = state_with_project(dir.path().to_str().unwrap());
+        let mut state = picker_state_with_project(dir.path().to_str().unwrap());
 
-        let (_, actions) = handle_event(&mut state, &Event::SelectProject).unwrap();
+        let (_, actions) = do_select(&mut state).unwrap();
 
-        assert_eq!(state.view_mode, ViewMode::ProjectsWithoutSessions);
         assert!(matches!(actions.as_slice(), [Action::CreateSession { .. }]));
     }
 
     #[test]
-    fn select_project_records_session_path_for_disambiguation() {
+    fn select_records_session_path_for_disambiguation() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().to_str().unwrap().to_string();
-        let mut state = state_with_project(&path);
+        let mut state = picker_state_with_project(&path);
 
-        handle_event(&mut state, &Event::SelectProject).unwrap();
+        do_select(&mut state).unwrap();
 
         assert_eq!(state.session_paths.get("demo"), Some(&path));
     }
 
     #[test]
     fn project_with_active_session_at_other_path_is_not_active() {
-        // Two projects share the basename "demo" -- one at /a/demo, one at
-        // /b/demo. A session named "demo" was opened against /a/demo. Only
-        // /a/demo should report as having an active session.
         let theme = Theme::default();
         let project_a = Project::new("/a/demo".to_string(), "demo".to_string());
         let project_b = Project::new("/b/demo".to_string(), "demo".to_string());
         let mut state = AppState::new(vec![project_a.clone(), project_b.clone()], theme);
-        state
-            .active_sessions
-            .insert("demo".to_string());
+        state.active_sessions.insert("demo".to_string());
         state
             .session_paths
             .insert("demo".to_string(), "/a/demo".to_string());
@@ -674,9 +541,6 @@ mod tests {
 
     #[test]
     fn unknown_session_falls_back_to_name_match() {
-        // Session that wasn't opened by zessionizer this lifetime -- we have
-        // no path record. Fall back to legacy name-only matching so the row
-        // still appears somewhere.
         let theme = Theme::default();
         let project = Project::new("/some/demo".to_string(), "demo".to_string());
         let mut state = AppState::new(vec![project.clone()], theme);
@@ -687,12 +551,8 @@ mod tests {
 
     #[test]
     fn session_update_prunes_paths_for_dead_sessions() {
-        // A session named "demo" was opened against /a/demo, then killed.
-        // The next SessionUpdate should drop the stale path so a different
-        // project that later opens with the same name doesn't inherit a
-        // path-mismatch from the dead one.
         let dir = TempDir::new().unwrap();
-        let mut state = state_with_project(dir.path().to_str().unwrap());
+        let mut state = picker_state_with_project(dir.path().to_str().unwrap());
         state
             .session_paths
             .insert("demo".to_string(), "/a/demo".to_string());
@@ -709,26 +569,142 @@ mod tests {
 
     #[test]
     fn kill_session_drops_path_record_immediately() {
-        // The user kills the selected session via `K`. The path record
-        // should be removed in the same turn -- not on the next
-        // SessionUpdate poll -- so a same-named project opened before the
-        // poll fires doesn't see a stale path mismatch.
         let theme = Theme::default();
         let project = Project::new("/a/demo".to_string(), "demo".to_string());
         let mut state = AppState::new(vec![project], theme);
-        state.view_mode = ViewMode::Sessions;
+        state.screen = Screen::Sessions;
         state.active_sessions.insert("demo".to_string());
         state
             .session_paths
             .insert("demo".to_string(), "/a/demo".to_string());
         state.apply_search_filter();
 
-        let (_, actions) = handle_event(&mut state, &Event::KillSession).unwrap();
+        let (_, actions) = do_kill(&mut state).unwrap();
 
         assert!(matches!(
             actions.as_slice(),
             [Action::KillSession { name }] if name == "demo"
         ));
         assert!(!state.session_paths.contains_key("demo"));
+    }
+
+    #[test]
+    fn typing_filters_and_resets_selection() {
+        let theme = Theme::default();
+        let a = Project::new("/x/alpha".to_string(), "alpha".to_string());
+        let b = Project::new("/x/beta".to_string(), "beta".to_string());
+        let mut state = AppState::new(vec![a, b], theme);
+        state.screen = Screen::Picker;
+        state.apply_search_filter();
+        state.selected_index = 1;
+
+        // Type 'a' -> filters; selection resets to top.
+        let (render, _) = handle_event(&mut state, &Event::Key(KeyPress::ch('a'))).unwrap();
+        assert!(render);
+        assert_eq!(state.selected_index, 0);
+        assert_eq!(state.query(), "a");
+    }
+
+    #[test]
+    fn n_opens_picker_and_esc_returns_to_sessions() {
+        let mut state = empty_state();
+        // Enter normal mode.
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        // 'n' -> picker.
+        handle_event(&mut state, &Event::Key(KeyPress::ch('n'))).unwrap();
+        assert_eq!(state.screen, Screen::Picker);
+
+        // Picker drops into insert; Esc -> normal, then Esc -> back to
+        // Sessions, staying in normal mode.
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        let (_, actions) =
+            handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        assert_eq!(state.screen, Screen::Sessions);
+        assert_eq!(state.editor.mode(), EditorMode::Normal);
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn esc_in_normal_on_sessions_closes() {
+        let mut state = empty_state();
+        // Enter normal mode (Esc in insert), then Esc again to close.
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        let (_, actions) =
+            handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        assert!(matches!(actions.as_slice(), [Action::CloseFocus]));
+    }
+
+    #[test]
+    fn ctrl_c_closes() {
+        let mut state = empty_state();
+        let (_, actions) = handle_event(&mut state, &Event::Key(KeyPress::ctrl('c'))).unwrap();
+        assert!(matches!(actions.as_slice(), [Action::CloseFocus]));
+    }
+
+    #[test]
+    fn q_in_normal_quits() {
+        let mut state = empty_state();
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        let (_, actions) = handle_event(&mut state, &Event::Key(KeyPress::ch('q'))).unwrap();
+        assert!(matches!(actions.as_slice(), [Action::CloseFocus]));
+    }
+
+    #[test]
+    fn closing_resets_view_for_next_open() {
+        let mut state = empty_state();
+        // Esc -> normal, n -> picker, type a query.
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('n'))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('z'))).unwrap();
+        assert_eq!(state.screen, Screen::Picker);
+
+        // Esc -> normal, then a close (q) must leave the warm instance reset so
+        // the next open shows the Sessions screen with an empty query.
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        let (_, actions) = handle_event(&mut state, &Event::Key(KeyPress::ch('q'))).unwrap();
+        assert!(matches!(actions.as_slice(), [Action::CloseFocus]));
+        assert_eq!(state.screen, Screen::Sessions);
+        assert_eq!(state.query(), "");
+    }
+
+    #[test]
+    fn n_on_picker_does_not_restart() {
+        let mut state = empty_state();
+        // Esc -> normal, n -> picker (which resets the editor to insert mode).
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('n'))).unwrap();
+        // Type a query on the picker (already in insert), back to normal.
+        handle_event(&mut state, &Event::Key(KeyPress::ch('z'))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        assert_eq!(state.query(), "z");
+
+        // 'n' again on the picker must not wipe the query.
+        let (render, _) = handle_event(&mut state, &Event::Key(KeyPress::ch('n'))).unwrap();
+        assert!(!render);
+        assert_eq!(state.screen, Screen::Picker);
+        assert_eq!(state.query(), "z");
+    }
+
+    #[test]
+    fn reset_view_returns_to_fresh_launch() {
+        let mut state = empty_state();
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('n'))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('x'))).unwrap();
+
+        state.reset_view();
+
+        assert_eq!(state.screen, Screen::Sessions);
+        assert_eq!(state.query(), "");
+        assert_eq!(state.selected_index, 0);
+    }
+
+    // Touch `fs` so the import matches the original test module surface.
+    #[test]
+    fn tempdir_path_is_usable() {
+        let dir = TempDir::new().unwrap();
+        let marker = dir.path().join(".keep");
+        fs::write(&marker, b"x").unwrap();
+        assert!(marker.exists());
     }
 }

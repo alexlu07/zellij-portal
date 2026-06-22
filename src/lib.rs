@@ -186,7 +186,9 @@ pub mod ui;
 
 pub mod observability;
 
-pub use app::{handle_event, Action, AppState, Event, InputMode, SearchFocus, ViewMode};
+pub use app::{
+    handle_event, Action, AppState, EditorMode, Event, KeyCode, KeyPress, LineEditor, Screen,
+};
 pub use domain::{Project, Result, ZessionizerError};
 pub use ui::Theme;
 

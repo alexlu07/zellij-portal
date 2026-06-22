@@ -10,37 +10,22 @@
 //! (filtered projects, selected index) to maintain consistency and simplify
 //! state transitions. View models are computed on-demand from state snapshots.
 //!
+//! The search query is owned by a [`LineEditor`](crate::app::editor::LineEditor),
+//! a persistent vim-style single-line editor that is always focused (the
+//! telescope model). The result list is filtered against the editor's text and
+//! the current [`Screen`].
+//!
 //! # State Components
 //!
 //! - **Projects**: Master list of all known projects from storage
-//! - **Filtered Projects**: Subset after applying view mode and search filters
+//! - **Filtered Projects**: Subset after applying screen and search filters
 //! - **Selection**: Current cursor position within filtered results
-//! - **Input Mode**: Controls keybinding interpretation and UI layout
-//! - **View Mode**: Determines base project filtering (sessions vs. all)
+//! - **Editor**: The persistent search-bar line editor (text + vim mode)
+//! - **Screen**: Sessions switcher vs. directory picker
 //! - **Active Sessions**: Set of currently running Zellij session names
-//!
-//! # View Model Computation
-//!
-//! The `compute_viewmodel` method transforms state into a renderable UI
-//! representation, handling windowing, fuzzy match highlighting, and responsive
-//! layout adjustments based on terminal dimensions.
-//!
-//! # Example
-//!
-//! ```rust
-//! use crate::app::AppState;
-//! use crate::domain::Project;
-//! use crate::ui::theme::Theme;
-//!
-//! let projects = vec![
-//!     Project { name: "project-a".into(), path: "/path/to/a".into() },
-//! ];
-//! let mut state = AppState::new(projects, Theme::default());
-//! state.apply_search_filter();
-//! let viewmodel = state.compute_viewmodel(24, 80);
-//! ```
 
-use super::modes::{InputMode, ViewMode};
+use super::editor::{EditorMode, LineEditor};
+use super::modes::Screen;
 use crate::domain::Project;
 use crate::ui::theme::Theme;
 use fuzzy_matcher::skim::SkimMatcherV2;
@@ -49,8 +34,8 @@ use std::collections::{HashMap, HashSet};
 /// Central application state container.
 ///
 /// Holds all transient UI state including project lists, filters, selection,
-/// and mode information. Mutated by the event handler in response to user input
-/// and system events. View models are computed on-demand from state snapshots.
+/// the search-bar editor, and screen. Mutated by the event handler in response
+/// to user input and system events. View models are computed on-demand.
 #[derive(Debug, Clone)]
 pub struct AppState {
     /// Master list of all projects loaded from storage.
@@ -59,46 +44,25 @@ pub struct AppState {
     /// worker responses arrive with new or reordered projects.
     pub projects: Vec<Project>,
 
-    /// Projects matching current view mode and search query.
+    /// Projects matching the current screen and search query.
     ///
     /// Recomputed by `apply_search_filter()` after state changes. Used for
     /// rendering and selection bounds checking.
     pub filtered_projects: Vec<Project>,
 
     /// Zero-based index of selected project within `filtered_projects`.
-    ///
-    /// Clamped to valid bounds by `apply_search_filter()`. Wraps around during
-    /// navigation via `move_selection_up/down()`.
     pub selected_index: usize,
 
-    /// Current input handling mode.
-    ///
-    /// Determines active keybindings and UI layout (search bar visibility,
-    /// footer text). Changed by mode switching events.
-    pub input_mode: InputMode,
+    /// The persistent search-bar line editor (query text + vim mode).
+    pub editor: LineEditor,
 
-    /// Current search query string.
-    ///
-    /// Accumulated by `Char` events, reduced by `Backspace` events, cleared
-    /// by `ExitSearch` and `Escape` events. Tokenized for filtering.
-    pub search_query: String,
-
-    /// Current view filtering mode.
-    ///
-    /// Determines which projects are visible before search filtering. Changed
-    /// by `ShowProjects` and `ShowSessions` events.
-    pub view_mode: ViewMode,
+    /// Which screen is currently showing (sessions switcher vs. picker).
+    pub screen: Screen,
 
     /// Color scheme for UI rendering.
-    ///
-    /// Loaded from Zellij configuration on plugin initialization. Stored in
-    /// state for access by view model computation.
     pub theme: Theme,
 
     /// Set of currently active Zellij session names.
-    ///
-    /// Updated by `SessionUpdate` events. Used for view mode filtering and
-    /// determining whether to create or switch sessions.
     pub active_sessions: HashSet<String>,
 
     /// Map from a session name we ourselves opened (or switched to) to the
@@ -107,50 +71,26 @@ pub struct AppState {
     /// Lets the Sessions view disambiguate projects that share a basename:
     /// only the project at the recorded path is shown as "active" for that
     /// session name. Falls back to a name-only match for sessions whose
-    /// origin we don't know (e.g., started before the plugin loaded or by
-    /// something other than zessionizer).
+    /// origin we don't know.
     pub session_paths: HashMap<String, String>,
 
     /// Name of the current Zellij session.
-    ///
-    /// Updated by `SessionUpdate` events. Used to filter out the current session
-    /// from the Sessions view.
     pub current_session: Option<String>,
 }
 
 impl AppState {
     /// Creates a new application state with initial projects and theme.
     ///
-    /// Initializes all collections to empty, sets default modes (Normal input,
-    /// Sessions view), and prepares for project filtering.
-    ///
-    /// # Parameters
-    ///
-    /// * `projects` - Initial project list (typically empty until worker loads data)
-    /// * `theme` - Color scheme for UI rendering
-    ///
-    /// # Returns
-    ///
-    /// A new `AppState` with default initialization.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use crate::app::AppState;
-    /// use crate::ui::theme::Theme;
-    ///
-    /// let state = AppState::new(vec![], Theme::default());
-    /// assert_eq!(state.selected_index, 0);
-    /// ```
+    /// Starts on the Sessions screen with an empty search-bar editor in insert
+    /// mode.
     #[must_use]
     pub fn new(projects: Vec<Project>, theme: Theme) -> Self {
         Self {
             projects,
             filtered_projects: vec![],
             selected_index: 0,
-            input_mode: InputMode::Normal,
-            search_query: String::new(),
-            view_mode: ViewMode::Sessions,
+            editor: LineEditor::new(),
+            screen: Screen::Sessions,
             theme,
             active_sessions: HashSet::new(),
             session_paths: HashMap::new(),
@@ -160,7 +100,7 @@ impl AppState {
 
     /// Moves selection cursor down by one position, wrapping to top if at end.
     ///
-    /// Called by `KeyDown` event handler. No-op if filtered projects list is empty.
+    /// No-op if filtered projects list is empty.
     pub fn move_selection_down(&mut self) {
         if self.filtered_projects.is_empty() {
             return;
@@ -170,7 +110,7 @@ impl AppState {
 
     /// Moves selection cursor up by one position, wrapping to bottom if at start.
     ///
-    /// Called by `KeyUp` event handler. No-op if filtered projects list is empty.
+    /// No-op if filtered projects list is empty.
     pub fn move_selection_up(&mut self) {
         if self.filtered_projects.is_empty() {
             return;
@@ -183,25 +123,23 @@ impl AppState {
     }
 
     /// Returns a reference to the currently selected project, if any.
-    ///
-    /// Returns `None` if the filtered projects list is empty or the selected index
-    /// is out of bounds (which should never occur due to clamping).
     #[must_use]
     pub fn selected_project(&self) -> Option<&Project> {
         self.filtered_projects.get(self.selected_index)
     }
 
+    /// The current search query text (owned by the editor).
+    #[must_use]
+    pub fn query(&self) -> String {
+        self.editor.text()
+    }
+
     /// Whether `project` should be treated as having a live Zellij session.
     ///
-    /// When zessionizer itself opened the session, `session_paths` records
-    /// the project path it was opened against; the project is "active" only
-    /// if its stored path matches that record. For sessions whose origin
-    /// we don't know (started before the plugin loaded, or by something
-    /// other than zessionizer), fall back to the legacy name-only match.
-    /// In the fallback case, *every* project sharing the basename will
-    /// appear active simultaneously -- there's no way to disambiguate
-    /// without a record. Re-opening one of them through zessionizer claims
-    /// the name strictly going forward.
+    /// When zessionizer itself opened the session, `session_paths` records the
+    /// project path it was opened against; the project is "active" only if its
+    /// stored path matches. For sessions whose origin we don't know, fall back
+    /// to a name-only match.
     #[must_use]
     pub fn project_has_active_session(&self, project: &Project) -> bool {
         if !self.active_sessions.contains(&project.name) {
@@ -212,24 +150,26 @@ impl AppState {
             .map_or(true, |known_path| known_path == &project.path)
     }
 
-    /// Applies view mode and search filters to the master project list.
+    /// Applies the current screen and search filter to the master project list.
+    ///
+    /// The Sessions screen shows projects with an active session; the Picker
+    /// screen shows projects without one. Selection is clamped to bounds.
     pub fn apply_search_filter(&mut self) {
         use fuzzy_matcher::FuzzyMatcher;
 
+        let query = self.editor.text();
+
         let _span = tracing::debug_span!("apply_search_filter",
             total_projects = self.projects.len(),
-            query_len = self.search_query.len(),
-            view_mode = ?self.view_mode
+            query_len = query.len(),
+            screen = ?self.screen
         )
         .entered();
 
-        let tokens: Vec<String> = if self.search_query.is_empty() {
+        let tokens: Vec<String> = if query.is_empty() {
             vec![]
         } else {
-            self.search_query
-                .split_whitespace()
-                .map(str::to_lowercase)
-                .collect()
+            query.split_whitespace().map(str::to_lowercase).collect()
         };
 
         let matcher = if tokens.is_empty() {
@@ -238,7 +178,7 @@ impl AppState {
             Some(SkimMatcherV2::default())
         };
 
-        let in_sessions = matches!(self.view_mode, ViewMode::Sessions);
+        let in_sessions = matches!(self.screen, Screen::Sessions);
         let filtered_iter = self.projects.iter().filter(|project| {
             let has_session = self.project_has_active_session(project);
             if has_session != in_sessions {
@@ -267,6 +207,27 @@ impl AppState {
         );
     }
 
+    /// Resets the selection to the top of the filtered list.
+    ///
+    /// Called when the query changes (telescope-style: each edit jumps the
+    /// highlight back to the best match).
+    pub fn reset_selection(&mut self) {
+        self.selected_index = 0;
+    }
+
+    /// Resets the transient UI back to a fresh launch: empty search bar in
+    /// insert mode, Sessions screen, selection at the top. Leaves warm data
+    /// (projects, active sessions) intact.
+    ///
+    /// Invoked when the plugin becomes visible again, so a hidden-then-shown
+    /// instance doesn't reappear mid-edit on the previous query/mode.
+    pub fn reset_view(&mut self) {
+        self.editor.reset();
+        self.screen = Screen::Sessions;
+        self.apply_search_filter();
+        self.reset_selection();
+    }
+
     /// Computes a renderable UI view model from current state and terminal dimensions.
     #[must_use]
     pub fn compute_viewmodel(&self, rows: usize, cols: usize) -> crate::ui::viewmodel::UIViewModel {
@@ -277,11 +238,11 @@ impl AppState {
                 header: self.compute_header(),
                 footer: self.compute_footer(),
                 empty_state: None,
-                search_bar: self.compute_search_bar(),
+                search_bar: Some(self.compute_search_bar()),
             };
         }
 
-        let available_rows = self.calculate_available_rows(rows);
+        let available_rows = Self::calculate_available_rows(rows);
 
         let mut visible_start = self.selected_index.saturating_sub(available_rows / 2);
         let visible_end = (visible_start + available_rows).min(self.filtered_projects.len());
@@ -291,12 +252,11 @@ impl AppState {
             visible_start = visible_end.saturating_sub(available_rows);
         }
 
-        let matcher = if matches!(self.input_mode, InputMode::Search(_))
-            && !self.search_query.is_empty()
-        {
-            Some(SkimMatcherV2::default())
-        } else {
+        let query = self.editor.text();
+        let matcher = if query.is_empty() {
             None
+        } else {
+            Some(SkimMatcherV2::default())
         };
 
         let display_items: Vec<crate::ui::viewmodel::DisplayItem> = self.filtered_projects
@@ -305,7 +265,7 @@ impl AppState {
             .enumerate()
             .map(|(relative_idx, project)| {
                 let absolute_idx = visible_start + relative_idx;
-                self.compute_display_item(project, absolute_idx, cols, matcher.as_ref())
+                self.compute_display_item(project, absolute_idx, cols, matcher.as_ref(), &query)
             })
             .collect();
 
@@ -317,7 +277,7 @@ impl AppState {
             header: self.compute_header(),
             footer: self.compute_footer(),
             empty_state: None,
-            search_bar: self.compute_search_bar(),
+            search_bar: Some(self.compute_search_bar()),
         }
     }
 
@@ -327,6 +287,7 @@ impl AppState {
         absolute_idx: usize,
         cols: usize,
         matcher: Option<&SkimMatcherV2>,
+        query: &str,
     ) -> crate::ui::viewmodel::DisplayItem {
         const NAME_COLUMN_WIDTH: usize = 37;
         const SAFETY_MARGIN: usize = 2;
@@ -346,8 +307,9 @@ impl AppState {
 
         let path = Self::format_display_path(&project.path, max_path_width);
 
-        let highlight_ranges =
-            matcher.map_or_else(Vec::new, |m| self.compute_highlight_ranges(&project.name, m));
+        let highlight_ranges = matcher.map_or_else(Vec::new, |m| {
+            Self::compute_highlight_ranges(&project.name, m, query)
+        });
 
         crate::ui::viewmodel::DisplayItem {
             name,
@@ -358,10 +320,14 @@ impl AppState {
         }
     }
 
-    fn compute_highlight_ranges(&self, text: &str, matcher: &SkimMatcherV2) -> Vec<(usize, usize)> {
+    fn compute_highlight_ranges(
+        text: &str,
+        matcher: &SkimMatcherV2,
+        query: &str,
+    ) -> Vec<(usize, usize)> {
         use fuzzy_matcher::FuzzyMatcher;
 
-        if let Some((_score, indices)) = matcher.fuzzy_indices(text, &self.search_query) {
+        if let Some((_score, indices)) = matcher.fuzzy_indices(text, query) {
             let mut ranges = Vec::new();
             let mut start = None;
             let mut prev = None;
@@ -395,9 +361,9 @@ impl AppState {
     }
 
     fn compute_header(&self) -> crate::ui::viewmodel::HeaderInfo {
-        let (view_name, count) = match self.view_mode {
-            ViewMode::Sessions => ("Active Sessions", self.filtered_projects.len()),
-            ViewMode::ProjectsWithoutSessions => ("All Projects", self.filtered_projects.len()),
+        let (view_name, count) = match self.screen {
+            Screen::Sessions => ("Sessions", self.filtered_projects.len()),
+            Screen::Picker => ("New Session", self.filtered_projects.len()),
         };
         crate::ui::viewmodel::HeaderInfo {
             title: format!(" {view_name} ({count}) "),
@@ -405,44 +371,39 @@ impl AppState {
     }
 
     fn compute_footer(&self) -> crate::ui::viewmodel::FooterInfo {
-        use crate::app::modes::SearchFocus;
-
-        let keybindings = match (self.input_mode, self.view_mode) {
-            (InputMode::Search(SearchFocus::Typing), _) => {
-                "ESC: exit search  Enter: select  Ctrl+n/p: navigate  Type to filter".to_string()
-            }
-            (InputMode::Search(SearchFocus::Navigating), _) => {
-                "ESC: exit search  /: edit query  j/k or Ctrl+n/p: navigate  Enter: select"
-                    .to_string()
-            }
-            (InputMode::Normal, ViewMode::Sessions) => {
-                "j/k or Ctrl+n/p: navigate  /: search  n: new  K: kill  Enter: switch  q: quit"
-                    .to_string()
-            }
-            (InputMode::Normal, ViewMode::ProjectsWithoutSessions) => {
-                "j/k or Ctrl+n/p: navigate  /: search  s: sessions  Enter: create  q: quit"
-                    .to_string()
-            }
+        let keybindings = match self.editor.mode() {
+            EditorMode::Insert => "INSERT  Esc: normal  Ctrl-c: close  Enter: select".to_string(),
+            EditorMode::Visual => "VISUAL  d/c: edit  Esc: normal".to_string(),
+            EditorMode::Replace => "REPLACE  Esc: normal".to_string(),
+            EditorMode::Normal => match self.screen {
+                Screen::Sessions => {
+                    "NORMAL  j/k: nav  i: insert  n: new  K: kill  Enter: switch  Esc: quit"
+                        .to_string()
+                }
+                Screen::Picker => {
+                    "NORMAL  j/k: nav  i: insert  Enter: create  Esc: back".to_string()
+                }
+            },
         };
 
         crate::ui::viewmodel::FooterInfo { keybindings }
     }
 
-    fn compute_search_bar(&self) -> Option<crate::ui::viewmodel::SearchBarInfo> {
-        if matches!(self.input_mode, InputMode::Search(_)) {
-            Some(crate::ui::viewmodel::SearchBarInfo {
-                query: self.search_query.clone(),
-            })
-        } else {
-            None
+    fn compute_search_bar(&self) -> crate::ui::viewmodel::SearchBarInfo {
+        crate::ui::viewmodel::SearchBarInfo {
+            query: self.editor.text(),
+            cursor: self.editor.cursor(),
+            block_cursor: self.editor.mode() != EditorMode::Insert,
+            selection: self.editor.visual_selection(),
         }
     }
 
-    const fn calculate_available_rows(&self, total_rows: usize) -> usize {
-        match self.input_mode {
-            InputMode::Normal => total_rows.saturating_sub(6),
-            InputMode::Search(_) => total_rows.saturating_sub(9),
-        }
+    /// Lines of chrome reserved above/below the result rows. The search bar is
+    /// always present (the telescope model), so this is constant.
+    const fn calculate_available_rows(total_rows: usize) -> usize {
+        // blank + header + border + search bar (3) + table header + border +
+        // footer = 9 lines of chrome.
+        total_rows.saturating_sub(9)
     }
 
     fn format_display_path(path: &str, max_width: usize) -> String {
