@@ -3,9 +3,9 @@
 //! This module renders the empty state message displayed when no projects or
 //! sessions are available.
 
+use crate::ui::helpers::position_cursor;
 use crate::ui::theme::Theme;
 use crate::ui::viewmodel::EmptyState;
-use crate::ui::helpers::position_cursor;
 
 /// Renders the empty state message.
 ///

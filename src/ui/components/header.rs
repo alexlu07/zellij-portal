@@ -3,9 +3,9 @@
 //! This module renders the plugin title bar with centered text, theme-aware
 //! colors, and optional background styling.
 
+use crate::ui::helpers::position_cursor;
 use crate::ui::theme::Theme;
 use crate::ui::viewmodel::HeaderInfo;
-use crate::ui::helpers::position_cursor;
 
 /// Renders the header title bar at the specified row.
 ///

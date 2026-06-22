@@ -24,8 +24,8 @@
 
 use crate::app::AppState;
 use crate::ui::components;
-use crate::ui::viewmodel::UIViewModel;
 use crate::ui::theme::Theme;
+use crate::ui::viewmodel::UIViewModel;
 
 /// Renders the plugin UI to stdout.
 ///

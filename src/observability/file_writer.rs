@@ -112,9 +112,9 @@ impl FileWriter {
             *writer = Some(file);
         }
 
-        let file = writer.as_mut().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::Other, "No file available")
-        })?;
+        let file = writer
+            .as_mut()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "No file available"))?;
 
         writeln!(file, "{json}")?;
         file.flush()?;
@@ -179,16 +179,16 @@ impl FileWriter {
     /// Ignores individual file deletion errors to ensure cleanup continues even
     /// if some files cannot be removed.
     fn cleanup_old_backups(&self) -> std::io::Result<()> {
-        let parent_dir = self.file_path.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::Other, "No parent directory")
-        })?;
+        let parent_dir = self
+            .file_path
+            .parent()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "No parent directory"))?;
 
-        let file_stem = self.file_path
+        let file_stem = self
+            .file_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::Other, "Invalid file name")
-            })?;
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "Invalid file name"))?;
 
         // Find all backup files
         let mut backups: Vec<PathBuf> = fs::read_dir(parent_dir)?

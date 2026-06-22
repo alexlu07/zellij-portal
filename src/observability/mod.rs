@@ -48,8 +48,8 @@
 //! - [`file_writer`]: Rotating file writer with size-based rotation
 
 mod file_writer;
+mod init;
 mod span_formatter;
 mod tracer;
-mod init;
 
 pub use init::init_tracing;

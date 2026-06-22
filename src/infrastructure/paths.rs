@@ -189,7 +189,10 @@ mod tests {
             expand_to_host_path("~/Projects/foo", home),
             PathBuf::from("/Users/alice/Projects/foo"),
         );
-        assert_eq!(expand_to_host_path("~", home), PathBuf::from("/Users/alice"));
+        assert_eq!(
+            expand_to_host_path("~", home),
+            PathBuf::from("/Users/alice")
+        );
     }
 
     #[test]

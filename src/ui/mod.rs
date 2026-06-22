@@ -30,14 +30,12 @@
 //! render(&state, 24, 80); // Renders to stdout
 //! ```
 
-pub mod viewmodel;
-pub mod renderer;
 pub mod components;
 pub mod helpers;
+pub mod renderer;
 pub mod theme;
+pub mod viewmodel;
 
-pub use viewmodel::{
-    UIViewModel, DisplayItem, HeaderInfo, FooterInfo, EmptyState, SearchBarInfo,
-};
 pub use renderer::render;
 pub use theme::Theme;
+pub use viewmodel::{DisplayItem, EmptyState, FooterInfo, HeaderInfo, SearchBarInfo, UIViewModel};

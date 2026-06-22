@@ -71,9 +71,7 @@ impl SpanExporter for FileSpanExporter {
 
         match self.writer.write_line(&json_string) {
             Ok(()) => Box::pin(std::future::ready(Ok(()))),
-            Err(e) => {
-                Box::pin(std::future::ready(Err(TraceError::from(e.to_string()))))
-            }
+            Err(e) => Box::pin(std::future::ready(Err(TraceError::from(e.to_string())))),
         }
     }
 
@@ -134,17 +132,11 @@ impl std::fmt::Debug for FileSpanExporter {
 /// let path = PathBuf::from("/tmp/traces.json");
 /// let provider = create_tracer_provider(path, resource);
 /// ```
-pub fn create_tracer_provider(
-    file_path: PathBuf,
-    resource: Resource,
-) -> TracerProvider {
+pub fn create_tracer_provider(file_path: PathBuf, resource: Resource) -> TracerProvider {
     let exporter = FileSpanExporter::new(file_path, resource.clone());
 
     TracerProvider::builder()
-        .with_config(
-            opentelemetry_sdk::trace::Config::default()
-                .with_resource(resource)
-        )
+        .with_config(opentelemetry_sdk::trace::Config::default().with_resource(resource))
         .with_simple_exporter(exporter)
         .build()
 }

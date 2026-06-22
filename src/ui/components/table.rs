@@ -4,9 +4,9 @@
 //! NAME and PATH columns. It supports selection highlighting and fuzzy match
 //! highlighting.
 
+use crate::ui::helpers::{self, position_cursor};
 use crate::ui::theme::Theme;
 use crate::ui::viewmodel::DisplayItem;
-use crate::ui::helpers::{self, position_cursor};
 
 /// Renders the table column headers at the specified row.
 ///

@@ -210,7 +210,8 @@ impl Storage for JsonStorage {
         let _span = tracing::debug_span!("json_add_project",
             project_path = %project.path,
             project_name = %project.name
-        ).entered();
+        )
+        .entered();
 
         let id = if let Some(existing) = self.data.projects.get_mut(&project.path) {
             tracing::debug!("updating existing project");
@@ -220,14 +221,20 @@ impl Storage for JsonStorage {
 
             // Calculate ID based on position (not ideal but consistent with interface)
             i64::try_from(
-                self.data.projects.keys()
+                self.data
+                    .projects
+                    .keys()
                     .position(|k| k == &project.path)
-                    .unwrap_or(0)
-            ).unwrap_or(0) + 1
+                    .unwrap_or(0),
+            )
+            .unwrap_or(0)
+                + 1
         } else {
             tracing::debug!("inserting new project");
             let id = self.next_project_id();
-            self.data.projects.insert(project.path.clone(), project.clone());
+            self.data
+                .projects
+                .insert(project.path.clone(), project.clone());
             id
         };
 
@@ -239,9 +246,8 @@ impl Storage for JsonStorage {
     }
 
     fn add_projects_batch(&mut self, projects: &[ProjectRecord]) -> Result<Vec<ProjectRecord>> {
-        let _span = tracing::debug_span!("json_add_projects_batch",
-            count = projects.len()
-        ).entered();
+        let _span =
+            tracing::debug_span!("json_add_projects_batch", count = projects.len()).entered();
 
         let mut added = Vec::with_capacity(projects.len());
 
@@ -252,7 +258,9 @@ impl Storage for JsonStorage {
                 existing.access_count = existing.access_count.max(project.access_count);
                 added.push(existing.clone());
             } else {
-                self.data.projects.insert(project.path.clone(), project.clone());
+                self.data
+                    .projects
+                    .insert(project.path.clone(), project.clone());
                 added.push(project.clone());
             }
         }
@@ -277,9 +285,13 @@ impl Storage for JsonStorage {
         let _span = tracing::debug_span!("json_update_project_access",
             path = %path,
             timestamp = timestamp
-        ).entered();
+        )
+        .entered();
 
-        let project = self.data.projects.get_mut(path)
+        let project = self
+            .data
+            .projects
+            .get_mut(path)
             .ok_or_else(|| ZessionizerError::Storage(format!("project not found: {path}")))?;
 
         project.last_accessed = Some(timestamp);
@@ -289,17 +301,15 @@ impl Storage for JsonStorage {
         self.dirty = true;
         self.save_to_file()?;
 
-        tracing::debug!(
-            new_count = new_count,
-            "project access updated"
-        );
+        tracing::debug!(new_count = new_count, "project access updated");
         Ok(())
     }
 
     fn get_project_by_path(&self, path: &str) -> Result<Option<ProjectRecord>> {
         let _span = tracing::debug_span!("json_get_project_by_path",
             path = %path
-        ).entered();
+        )
+        .entered();
 
         let project = self.data.projects.get(path).cloned();
 
@@ -317,16 +327,21 @@ impl Storage for JsonStorage {
     }
 
     fn sync_sessions(&mut self, active_session_names: &[String]) -> Result<()> {
-        let _span = tracing::debug_span!("json_sync_sessions",
+        let _span = tracing::debug_span!(
+            "json_sync_sessions",
             active_count = active_session_names.len()
-        ).entered();
+        )
+        .entered();
 
         // Clear old sessions and rebuild from active list
         self.data.sessions.clear();
 
         // For each active session, try to find matching project
         for session_name in active_session_names {
-            if let Some(project) = self.data.projects.values()
+            if let Some(project) = self
+                .data
+                .projects
+                .values()
                 .find(|p| p.name == *session_name)
             {
                 self.data.sessions.push(SessionRecord {
@@ -339,10 +354,7 @@ impl Storage for JsonStorage {
         self.dirty = true;
         self.save_to_file()?;
 
-        tracing::debug!(
-            synced_count = self.data.sessions.len(),
-            "sessions synced"
-        );
+        tracing::debug!(synced_count = self.data.sessions.len(), "sessions synced");
         Ok(())
     }
 }

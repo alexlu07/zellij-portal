@@ -148,11 +148,10 @@ impl Theme {
     /// # Ok::<(), String>(())
     /// ```
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let contents = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read theme file: {e}"))?;
+        let contents =
+            fs::read_to_string(path).map_err(|e| format!("Failed to read theme file: {e}"))?;
 
-        toml::from_str(&contents)
-            .map_err(|e| format!("Failed to parse theme TOML: {e}"))
+        toml::from_str(&contents).map_err(|e| format!("Failed to parse theme TOML: {e}"))
     }
 
     /// Converts a hex color to RGB tuple.

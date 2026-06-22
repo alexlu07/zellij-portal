@@ -31,20 +31,20 @@
 //! render_normal_mode(&vm, &theme, 80, 24);
 //! ```
 
-mod header;
+mod empty;
 mod footer;
+mod header;
 mod search;
 mod table;
-mod empty;
 
 pub use empty::render_empty_state;
 
-use crate::ui::theme::Theme;
-use crate::ui::viewmodel::{UIViewModel, SearchBarInfo};
 use crate::ui::helpers::position_cursor;
+use crate::ui::theme::Theme;
+use crate::ui::viewmodel::{SearchBarInfo, UIViewModel};
 
-use header::render_header;
 use footer::render_footer;
+use header::render_header;
 use search::render_search_bar;
 use table::{render_table_headers, render_table_rows};
 
@@ -136,7 +136,13 @@ pub fn render_normal_mode(vm: &UIViewModel, theme: &Theme, cols: usize, rows: us
 ///
 /// Reserves 9 lines for chrome (blank, header, 2 borders, search bar [3 lines],
 /// header row, footer). Fills remaining space with table rows and blank lines.
-pub fn render_search_mode(vm: &UIViewModel, search: &SearchBarInfo, theme: &Theme, cols: usize, rows: usize) {
+pub fn render_search_mode(
+    vm: &UIViewModel,
+    search: &SearchBarInfo,
+    theme: &Theme,
+    cols: usize,
+    rows: usize,
+) {
     let mut current_row = 2; // Start at row 2 (skip blank line at row 1)
 
     current_row = render_header(current_row, &vm.header, theme, cols);

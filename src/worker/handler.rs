@@ -38,7 +38,9 @@ impl ZessionizerWorker {
     pub fn new(_backend_param: String) -> Result<Self> {
         let path = paths::get_data_dir().join("projects.json");
         let storage: Box<dyn Storage> = Box::new(JsonStorage::new(path)?);
-        Ok(Self { storage: Some(storage) })
+        Ok(Self {
+            storage: Some(storage),
+        })
     }
 
     /// Returns a mutable reference to the storage backend, failing if not initialized.
@@ -94,7 +96,8 @@ impl ZessionizerWorker {
     fn handle_load_projects(&mut self, _with_sessions: bool) -> WorkerResponse {
         Self::handle_db_result(
             "load projects",
-            self.get_storage().and_then(|storage| storage.get_all_projects()),
+            self.get_storage()
+                .and_then(|storage| storage.get_all_projects()),
             |mut records| {
                 sort_by_frecency(&mut records);
 
@@ -149,7 +152,8 @@ impl ZessionizerWorker {
 
         Self::handle_db_result(
             "add projects batch",
-            self.get_storage().and_then(|storage| storage.add_projects_batch(&records)),
+            self.get_storage()
+                .and_then(|storage| storage.add_projects_batch(&records)),
             |mut project_records| {
                 sort_by_frecency(&mut project_records);
 
@@ -171,7 +175,8 @@ impl ZessionizerWorker {
 
         Self::handle_db_result(
             "sync sessions",
-            self.get_storage().and_then(|storage| storage.sync_sessions(active_sessions)),
+            self.get_storage()
+                .and_then(|storage| storage.sync_sessions(active_sessions)),
             |()| {
                 tracing::debug!(session_count = count, "sessions synced successfully");
                 WorkerResponse::SessionsSynced { count }
@@ -187,7 +192,9 @@ impl ZessionizerWorker {
     ///
     /// Returns a context guard that must be held for the duration of the operation.
     fn attach_parent_trace_context(message: &WorkerMessage) -> Option<opentelemetry::ContextGuard> {
-        use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
+        use opentelemetry::trace::{
+            SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+        };
 
         let trace_context = match message {
             WorkerMessage::LoadProjects { trace_context, .. }
@@ -235,9 +242,9 @@ impl ZessionizerWorker {
                 self.handle_add_projects_batch(projects)
             }
 
-            WorkerMessage::SyncSessions { active_sessions, .. } => {
-                self.handle_sync_sessions(&active_sessions)
-            }
+            WorkerMessage::SyncSessions {
+                active_sessions, ..
+            } => self.handle_sync_sessions(&active_sessions),
         }
     }
 }

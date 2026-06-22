@@ -87,6 +87,8 @@ pub fn sort_by_frecency(records: &mut [ProjectRecord]) {
     records.sort_by(|a, b| {
         let score_a = calculate_score(a, now);
         let score_b = calculate_score(b, now);
-        score_b.partial_cmp(&score_a).unwrap_or(std::cmp::Ordering::Equal)
+        score_b
+            .partial_cmp(&score_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
 }

@@ -72,10 +72,7 @@ impl SpanFormatter {
             })
             .collect();
 
-        let spans_json: Vec<JsonValue> = batch
-            .iter()
-            .map(Self::format_span)
-            .collect();
+        let spans_json: Vec<JsonValue> = batch.iter().map(Self::format_span).collect();
 
         serde_json::json!({
             "resourceSpans": [{
