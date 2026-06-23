@@ -65,6 +65,7 @@ impl ZessionizerWorker {
             name: record.name,
             last_accessed: record.last_accessed.unwrap_or(record.created_at),
             created_at: record.created_at,
+            display_name: None,
         }
     }
 
@@ -167,19 +168,70 @@ impl ZessionizerWorker {
         )
     }
 
-    /// Handles the `SyncSessions` message.
-    ///
-    /// Synchronizes the sessions table with the list of active Zellij sessions.
-    fn handle_sync_sessions(&mut self, active_sessions: &[String]) -> WorkerResponse {
-        let count = active_sessions.len();
+    /// Handles the `RemoveSessions` message (drop the named session records).
+    fn handle_remove_sessions(&mut self, names: &[String]) -> WorkerResponse {
+        let count = names.len();
 
         Self::handle_db_result(
-            "sync sessions",
+            "remove sessions",
             self.get_storage()
-                .and_then(|storage| storage.sync_sessions(active_sessions)),
+                .and_then(|storage| storage.remove_sessions(names)),
             |()| {
-                tracing::debug!(session_count = count, "sessions synced successfully");
+                tracing::debug!(session_count = count, "sessions removed successfully");
                 WorkerResponse::SessionsSynced { count }
+            },
+        )
+    }
+
+    /// Handles the `LoadSessions` message.
+    ///
+    /// Reads the persisted session->path records and last-session marker.
+    fn handle_load_sessions(&mut self) -> WorkerResponse {
+        let result = self.get_storage().and_then(|storage| {
+            let sessions = storage.get_all_sessions()?;
+            let last_session = storage.get_last_session()?;
+            Ok((sessions, last_session))
+        });
+
+        Self::handle_db_result("load sessions", result, |(records, last_session)| {
+            let sessions: Vec<(String, String)> = records
+                .into_iter()
+                .map(|r| (r.name, r.project_path))
+                .collect();
+            tracing::debug!(
+                session_count = sessions.len(),
+                last_session = ?last_session,
+                "sessions loaded from storage"
+            );
+            WorkerResponse::SessionsLoaded {
+                sessions,
+                last_session,
+            }
+        })
+    }
+
+    /// Handles the `RecordSession` message (upsert a session->path record).
+    fn handle_record_session(&mut self, name: &str, project_path: &str) -> WorkerResponse {
+        Self::handle_db_result(
+            "record session",
+            self.get_storage()
+                .and_then(|storage| storage.upsert_session(name, project_path)),
+            |()| {
+                tracing::debug!(session = %name, path = %project_path, "session path recorded");
+                WorkerResponse::SessionsSynced { count: 1 }
+            },
+        )
+    }
+
+    /// Handles the `SetLastSession` message.
+    fn handle_set_last_session(&mut self, name: &str) -> WorkerResponse {
+        Self::handle_db_result(
+            "set last session",
+            self.get_storage()
+                .and_then(|storage| storage.set_last_session(name)),
+            |()| {
+                tracing::debug!(session = %name, "last session recorded");
+                WorkerResponse::SessionsSynced { count: 1 }
             },
         )
     }
@@ -200,7 +252,10 @@ impl ZessionizerWorker {
             WorkerMessage::LoadProjects { trace_context, .. }
             | WorkerMessage::UpdateFrecency { trace_context, .. }
             | WorkerMessage::AddProjectsBatch { trace_context, .. }
-            | WorkerMessage::SyncSessions { trace_context, .. } => trace_context,
+            | WorkerMessage::RemoveSessions { trace_context, .. }
+            | WorkerMessage::LoadSessions { trace_context, .. }
+            | WorkerMessage::RecordSession { trace_context, .. }
+            | WorkerMessage::SetLastSession { trace_context, .. } => trace_context,
         }
         .as_ref()?;
 
@@ -242,9 +297,15 @@ impl ZessionizerWorker {
                 self.handle_add_projects_batch(projects)
             }
 
-            WorkerMessage::SyncSessions {
-                active_sessions, ..
-            } => self.handle_sync_sessions(&active_sessions),
+            WorkerMessage::RemoveSessions { names, .. } => self.handle_remove_sessions(&names),
+
+            WorkerMessage::LoadSessions { .. } => self.handle_load_sessions(),
+
+            WorkerMessage::RecordSession {
+                name, project_path, ..
+            } => self.handle_record_session(&name, &project_path),
+
+            WorkerMessage::SetLastSession { name, .. } => self.handle_set_last_session(&name),
         }
     }
 }

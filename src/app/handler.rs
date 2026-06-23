@@ -17,10 +17,11 @@ use crate::app::editor::{Dir, EditorOutcome, KeyPress, ListCmd};
 use crate::app::modes::Screen;
 use crate::app::{Action, AppState};
 use crate::domain::error::Result;
+use crate::domain::SESSION_NAME_SEP;
 use crate::infrastructure::from_sandbox_path;
 use crate::worker::{WorkerMessage, WorkerResponse};
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use zellij_tile::prelude::PermissionType;
 
 /// Events triggered by user input, system changes, or worker responses.
@@ -37,10 +38,11 @@ pub enum Event {
         current_session: Option<String>,
     },
 
-    /// Reports discovered project directories from a filesystem scan.
+    /// Reports directories discovered by a filesystem scan (every directory
+    /// under the scan roots, fzf-`Ctrl-T` style).
     ProjectsScanned {
-        /// Paths to marker files (`.git` directories or `.zessionizer` files).
-        git_directories: Vec<String>,
+        /// Directory paths in user-visible (`~/...`) form.
+        directories: Vec<String>,
     },
 
     /// Reports filesystem scan failure.
@@ -79,8 +81,6 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
             active_sessions,
             current_session,
         } => {
-            let mut actions = vec![];
-
             let added_count = active_sessions.difference(&state.active_sessions).count();
             let removed_count = state.active_sessions.difference(active_sessions).count();
             let current_changed = &state.current_session != current_session;
@@ -97,90 +97,49 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
             if added_count > 0 || removed_count > 0 || current_changed {
                 state.active_sessions.clone_from(active_sessions);
                 state.current_session.clone_from(current_session);
-                // Drop path records for sessions Zellij no longer reports as
-                // alive, so a future open of an unrelated project that reuses
-                // the same name doesn't inherit a stale path-mismatch.
-                state
-                    .session_paths
-                    .retain(|name, _| active_sessions.contains(name));
-
-                let session_names: Vec<String> = active_sessions.iter().cloned().collect();
-                actions.push(Action::PostToWorker(WorkerMessage::sync_sessions(
-                    session_names,
-                )));
-
+                // Deliberately do NOT prune `session_paths` here. Zellij's
+                // session list can arrive transiently incomplete (only the
+                // current session until a full refresh lands), so pruning
+                // against it would drop freshly loaded paths for live sessions.
+                // Stale entries for dead sessions are inert (rows are built from
+                // `active_sessions` only) and are cleaned on explicit kill.
                 state.apply_search_filter();
-                Ok((true, actions))
+                Ok((true, vec![]))
             } else {
-                tracing::debug!("sessions unchanged, skipping sync and render");
-                Ok((false, actions))
+                tracing::debug!("sessions unchanged, skipping render");
+                Ok((false, vec![]))
             }
         }
-        Event::ProjectsScanned { git_directories } => {
+        Event::ProjectsScanned { directories } => {
             tracing::debug!(
-                projects_found = git_directories.len(),
-                "projects scan completed"
+                directories_found = directories.len(),
+                "directory scan completed"
             );
 
-            // Strip the marker suffix (`/.git` or `/.zessionizer`) and convert
-            // the in-sandbox `/host/...` form back to the user-visible `~/...`
-            // form. Duplicate markers collapse via dedup, and a project nested
-            // inside another is dropped in favor of its outermost ancestor.
-            let mut candidates: Vec<(String, String)> = Vec::with_capacity(git_directories.len());
+            // Every directory is a potential session target (fzf-Ctrl-T style).
+            // Convert the in-sandbox `/host/...` form back to the user-visible
+            // `~/...` form, derive the basename as a display name, and dedup by
+            // path. Nested directories are kept on purpose -- they're all valid
+            // targets. Storage keys by full path, so same-basename directories
+            // at different paths stay distinct.
+            let mut projects: Vec<(String, String)> = Vec::with_capacity(directories.len());
             let mut seen: HashSet<String> = HashSet::new();
 
-            for marker_path in git_directories {
-                let project_sandbox = marker_path
-                    .strip_suffix("/.git")
-                    .or_else(|| marker_path.strip_suffix("/.zessionizer"))
-                    .unwrap_or(marker_path);
-
-                let project_path = from_sandbox_path(project_sandbox);
+            for dir in directories {
+                let project_path = from_sandbox_path(dir);
 
                 if !seen.insert(project_path.clone()) {
                     continue;
                 }
 
-                let project_name = project_path
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("unknown")
-                    .to_string();
-
-                candidates.push((project_path, project_name));
-            }
-
-            // Sort shortest-first so any accepted entry is a candidate ancestor
-            // for the longer paths that follow.
-            candidates.sort_by_key(|(p, _)| p.len());
-
-            let mut projects: Vec<(String, String)> = Vec::with_capacity(candidates.len());
-            for (project_path, project_name) in candidates {
-                let nested = projects
-                    .iter()
-                    .any(|(parent, _)| is_descendant(&project_path, parent));
-                if nested {
-                    tracing::debug!(
-                        project_path = %project_path,
-                        "skipping nested project (ancestor already accepted)"
-                    );
-                    continue;
-                }
-
-                tracing::debug!(
-                    project_name = %project_name,
-                    project_path = %project_path,
-                    "discovered project"
-                );
-
+                let project_name = basename(&project_path);
                 projects.push((project_path, project_name));
             }
 
             let mut actions = vec![];
 
             if projects.is_empty() {
-                tracing::debug!("no new projects found during scan");
+                tracing::debug!("no directories found during scan");
             } else {
                 actions.push(Action::PostToWorker(WorkerMessage::add_projects_batch(
                     projects,
@@ -190,7 +149,7 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
             Ok((false, actions))
         }
         Event::ScanFailed { error } => {
-            tracing::debug!(error = %error, "project scan failed");
+            tracing::debug!(error = %error, "directory scan failed");
             Ok((false, vec![]))
         }
         Event::PermissionsResult { granted: _ } => Ok((false, vec![])),
@@ -278,51 +237,118 @@ fn switch_screen(state: &mut AppState, screen: Screen, start: EditorStart) {
     state.reset_selection();
 }
 
-/// Selects the highlighted project: switch to its session if one exists, else
-/// create a new one. Records the session->path mapping for disambiguation.
+/// Acts on the highlighted row. On the Sessions screen this switches to the
+/// selected live session by its exact name; on the Picker screen it creates (or
+/// switches to) a session for the selected directory.
 ///
 /// Returns `Result` for uniformity with the rest of the `handle_event` family
 /// (future variants may fail).
 #[allow(clippy::unnecessary_wraps)]
 fn do_select(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
-    let Some(project) = state.selected_project() else {
-        tracing::debug!("no project selected");
+    let Some(project) = state.selected_project().cloned() else {
+        tracing::debug!("no selectable row");
         return Ok((false, vec![]));
     };
 
-    let project_name = project.name.clone();
-    let project_path = project.path.clone();
-
-    tracing::debug!(
-        project_name = %project_name,
-        project_path = %project_path,
-        has_active_session = state.active_sessions.contains(&project_name),
-        "project selected"
-    );
-
-    state
-        .session_paths
-        .insert(project_name.clone(), project_path.clone());
-
-    let action = if state.active_sessions.contains(&project_name) {
-        tracing::debug!(session_name = %project_name, "switching to existing session");
-        Action::SwitchSession {
-            name: project_name,
-            path: PathBuf::from(project_path),
-        }
-    } else {
-        tracing::debug!(session_name = %project_name, "creating new session");
-        Action::CreateSession {
-            name: project_name,
-            path: PathBuf::from(project_path),
+    let action = match state.screen {
+        Screen::Sessions => select_session(&project),
+        Screen::Picker => {
+            select_directory(&project, &state.active_sessions, &mut state.session_paths)
         }
     };
 
-    // Switching/creating hides the plugin; reset so the warm instance reopens
-    // on a fresh launch state.
+    // Persist the session->path record and the session we're leaving *before*
+    // the primary switch action (which closes the plugin), so they survive the
+    // in-memory wipe and feed the next open's paths and last-session ordering.
+    let mut actions = persist_session_actions(state, &action);
+    actions.push(action);
+
+    // Switching/creating closes the plugin; reset so the next open starts on a
+    // fresh launch state.
     state.reset_view();
 
-    Ok((false, vec![action]))
+    Ok((false, actions))
+}
+
+/// Builds the worker messages that persist session state implied by a primary
+/// switch/create action: the session->path record (when the path is known) and
+/// the name of the session we're switching away from.
+fn persist_session_actions(state: &AppState, primary: &Action) -> Vec<Action> {
+    let (Action::SwitchSession { name, path } | Action::CreateSession { name, path }) = primary
+    else {
+        return vec![];
+    };
+
+    let mut actions = Vec::new();
+
+    let path_str = path.to_string_lossy();
+    if !path_str.is_empty() {
+        actions.push(Action::PostToWorker(WorkerMessage::record_session(
+            name.clone(),
+            path_str.into_owned(),
+        )));
+    }
+
+    if let Some(current) = &state.current_session {
+        if current != name {
+            actions.push(Action::PostToWorker(WorkerMessage::set_last_session(
+                current.clone(),
+            )));
+        }
+    }
+
+    actions
+}
+
+/// Switches to an already-live session, identified by its exact name. The path
+/// is whatever directory we recorded it against (empty for orphan sessions);
+/// Zellij ignores the cwd when switching into an existing session, so an empty
+/// path is fine.
+fn select_session(project: &crate::domain::Project) -> Action {
+    tracing::debug!(session_name = %project.name, "switching to existing session");
+    Action::SwitchSession {
+        name: project.name.clone(),
+        path: PathBuf::from(project.path.clone()),
+    }
+}
+
+/// Creates a session for the selected directory, or switches to it if a session
+/// for this exact path is already live.
+///
+/// The session is named by the directory basename, qualified with parent
+/// components only when the basename would collide with a *different* live
+/// session (e.g. ~/Projects/foo and ~/Code/foo). Two directories sharing a
+/// basename thus get distinct session names instead of clobbering. Records the
+/// session->path mapping for disambiguation.
+fn select_directory(
+    project: &crate::domain::Project,
+    active_sessions: &HashSet<String>,
+    session_paths: &mut HashMap<String, String>,
+) -> Action {
+    let project_path = project.path.clone();
+
+    let session_name = unique_session_name(&project_path, active_sessions, session_paths);
+
+    // `unique_session_name` only returns a name that doesn't collide with a
+    // different path's session, so an existing session under this name is
+    // necessarily our own -> switch; otherwise create.
+    let switch_to_existing = active_sessions.contains(&session_name);
+
+    session_paths.insert(session_name.clone(), project_path.clone());
+
+    if switch_to_existing {
+        tracing::debug!(session_name = %session_name, project_path = %project_path, "switching to existing session for directory");
+        Action::SwitchSession {
+            name: session_name,
+            path: PathBuf::from(project_path),
+        }
+    } else {
+        tracing::debug!(session_name = %session_name, project_path = %project_path, "creating new session");
+        Action::CreateSession {
+            name: session_name,
+            path: PathBuf::from(project_path),
+        }
+    }
 }
 
 /// Kills the highlighted session (Sessions screen only).
@@ -338,11 +364,17 @@ fn do_kill(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
     };
 
     tracing::debug!(session_name = %name, "killing session");
-    // Drop the path record now so a same-named project opened before the next
-    // SessionUpdate poll doesn't mismatch.
+    // Drop the path record now (in-memory and persisted) so a same-named project
+    // opened later doesn't inherit a stale path.
     state.session_paths.remove(&name);
 
-    Ok((false, vec![Action::KillSession { name }]))
+    Ok((
+        false,
+        vec![
+            Action::PostToWorker(WorkerMessage::remove_sessions(vec![name.clone()])),
+            Action::KillSession { name },
+        ],
+    ))
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -369,6 +401,21 @@ fn handle_worker_response(
                 }
             }
         }
+        WorkerResponse::SessionsLoaded {
+            sessions,
+            last_session,
+        } => {
+            state.last_session.clone_from(last_session);
+            // Adopt every recorded path; rows are only ever built from
+            // `active_sessions`, and the next `SessionUpdate` prunes
+            // `session_paths` down to live sessions, so stale records here are
+            // harmless and just wait to be dropped.
+            for (name, path) in sessions {
+                state.session_paths.insert(name.clone(), path.clone());
+            }
+            state.apply_search_filter();
+            Ok((true, vec![]))
+        }
         WorkerResponse::FrecencyUpdated { path: _ }
         | WorkerResponse::SessionsSynced { count: _ } => Ok((false, vec![])),
         WorkerResponse::Error { message } => {
@@ -378,13 +425,54 @@ fn handle_worker_response(
     }
 }
 
-/// Returns `true` if `candidate` sits inside `parent` (and isn't `parent`
-/// itself). `Path::starts_with` matches whole components, so `~/a/foo` is not
-/// falsely treated as a descendant of `~/a/foobar`.
-fn is_descendant(candidate: &str, parent: &str) -> bool {
-    let parent_path = Path::new(parent.trim_end_matches('/'));
-    let candidate_path = Path::new(candidate);
-    candidate_path != parent_path && candidate_path.starts_with(parent_path)
+/// The final path component (directory basename) of `path`.
+fn basename(path: &str) -> String {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+/// Derives a session name for `path`: the basename when unique, otherwise the
+/// fewest trailing path components that avoid colliding with a *different*
+/// live session.
+///
+/// A name collides when a session by that name is already live and is **not**
+/// the one we opened for this very path (`session_paths` maps name -> path; an
+/// unknown-origin session with no record is treated as a collision so we don't
+/// silently adopt it). Example: with `~/Projects/foo` already open as `foo`,
+/// selecting `~/Code/foo` yields `Code:foo`.
+///
+/// Components are joined with [`SESSION_NAME_SEP`] (`:`), never `/`, because
+/// Zellij rejects session names containing `/` (the create would otherwise
+/// silently no-op). The user-facing list still renders the `/` form.
+fn unique_session_name(
+    path: &str,
+    active: &HashSet<String>,
+    session_paths: &HashMap<String, String>,
+) -> String {
+    let components: Vec<&str> = path
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if components.is_empty() {
+        return "unknown".to_string();
+    }
+
+    for take in 1..=components.len() {
+        let candidate = components[components.len() - take..].join(SESSION_NAME_SEP);
+        let collides = active.contains(&candidate)
+            && session_paths.get(&candidate).map_or(true, |p| p != path);
+        if !collides {
+            return candidate;
+        }
+    }
+
+    components.join(SESSION_NAME_SEP)
 }
 
 #[cfg(test)]
@@ -395,8 +483,6 @@ mod tests {
     use crate::domain::Project;
     use crate::ui::theme::Theme;
     use crate::worker::WorkerMessage;
-    use std::fs;
-    use tempfile::TempDir;
 
     fn extract_batch(actions: &[Action]) -> &[(String, String)] {
         match actions {
@@ -409,9 +495,9 @@ mod tests {
         AppState::new(vec![], Theme::default())
     }
 
-    fn scan_event(markers: &[&str]) -> Event {
+    fn scan_event(dirs: &[&str]) -> Event {
         Event::ProjectsScanned {
-            git_directories: markers.iter().map(|s| (*s).to_string()).collect(),
+            directories: dirs.iter().map(|s| (*s).to_string()).collect(),
         }
     }
 
@@ -429,9 +515,9 @@ mod tests {
     }
 
     #[test]
-    fn projects_scanned_strips_marker_and_uses_user_paths() {
+    fn scan_uses_basename_and_user_paths() {
         let mut state = empty_state();
-        let event = scan_event(&["/host/Projects/foo/.git"]);
+        let event = scan_event(&["/host/Projects/foo"]);
 
         let (_, actions) = handle_event(&mut state, &event).unwrap();
         let projects = extract_batch(&actions);
@@ -443,9 +529,9 @@ mod tests {
     }
 
     #[test]
-    fn projects_scanned_dedups_repos_with_both_markers() {
+    fn scan_dedups_repeated_paths() {
         let mut state = empty_state();
-        let event = scan_event(&["/host/Projects/foo/.git", "/host/Projects/foo/.zessionizer"]);
+        let event = scan_event(&["/host/Projects/foo", "/host/Projects/foo"]);
 
         let (_, actions) = handle_event(&mut state, &event).unwrap();
         let projects = extract_batch(&actions);
@@ -455,9 +541,9 @@ mod tests {
     }
 
     #[test]
-    fn projects_scanned_keeps_distinct_paths_with_same_basename() {
+    fn scan_keeps_distinct_paths_with_same_basename() {
         let mut state = empty_state();
-        let event = scan_event(&["/host/Projects/foo/.git", "/host/Code/foo/.git"]);
+        let event = scan_event(&["/host/Projects/foo", "/host/Code/foo"]);
 
         let (_, actions) = handle_event(&mut state, &event).unwrap();
         let projects = extract_batch(&actions);
@@ -469,33 +555,23 @@ mod tests {
     }
 
     #[test]
-    fn projects_scanned_drops_nested_submodule_in_favor_of_parent() {
+    fn scan_keeps_nested_directories() {
+        // Unlike the old git-marker scan, every directory is a valid target --
+        // a nested directory is kept, not dropped in favor of its parent.
         let mut state = empty_state();
-        let event = scan_event(&["/host/parent/outer/.git", "/host/parent/outer/inner/.git"]);
+        let event = scan_event(&["/host/parent/outer", "/host/parent/outer/inner"]);
 
         let (_, actions) = handle_event(&mut state, &event).unwrap();
         let projects = extract_batch(&actions);
 
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].0, "~/parent/outer");
-    }
-
-    #[test]
-    fn projects_scanned_does_not_drop_unrelated_paths_with_shared_prefix() {
-        let mut state = empty_state();
-        let event = scan_event(&["/host/parent/foobar/.git", "/host/parent/foo/.git"]);
-
-        let (_, actions) = handle_event(&mut state, &event).unwrap();
-        let projects = extract_batch(&actions);
-
-        let paths: Vec<&str> = projects.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(projects.len(), 2);
-        assert!(paths.contains(&"~/parent/foo"));
-        assert!(paths.contains(&"~/parent/foobar"));
+        let paths: Vec<&str> = projects.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(paths.contains(&"~/parent/outer"));
+        assert!(paths.contains(&"~/parent/outer/inner"));
     }
 
     #[test]
-    fn projects_scanned_emits_no_action_when_empty() {
+    fn scan_emits_no_action_when_empty() {
         let mut state = empty_state();
         let event = scan_event(&[]);
 
@@ -504,55 +580,218 @@ mod tests {
     }
 
     #[test]
-    fn select_creates_session_on_picker_screen() {
-        let dir = TempDir::new().unwrap();
-        let mut state = picker_state_with_project(dir.path().to_str().unwrap());
+    fn basename_takes_last_component() {
+        assert_eq!(basename("~/Projects/foo"), "foo");
+        assert_eq!(basename("~/Projects/foo/"), "foo");
+        assert_eq!(basename("foo"), "foo");
+    }
+
+    #[test]
+    fn unique_name_is_basename_without_collision() {
+        let active = HashSet::new();
+        let paths = HashMap::new();
+        assert_eq!(
+            unique_session_name("~/Projects/foo", &active, &paths),
+            "foo"
+        );
+    }
+
+    #[test]
+    fn unique_name_qualifies_on_collision() {
+        // "foo" is live for ~/Projects/foo; selecting ~/Code/foo must qualify.
+        let mut active = HashSet::new();
+        active.insert("foo".to_string());
+        let mut paths = HashMap::new();
+        paths.insert("foo".to_string(), "~/Projects/foo".to_string());
+
+        assert_eq!(
+            unique_session_name("~/Code/foo", &active, &paths),
+            "Code:foo"
+        );
+        // Re-selecting the original path keeps the bare name (it's ours).
+        assert_eq!(
+            unique_session_name("~/Projects/foo", &active, &paths),
+            "foo"
+        );
+    }
+
+    #[test]
+    fn unique_name_qualifies_against_unknown_session() {
+        // A session "foo" of unknown origin (no path record) is a collision.
+        let mut active = HashSet::new();
+        active.insert("foo".to_string());
+        let paths = HashMap::new();
+
+        assert_eq!(
+            unique_session_name("~/Code/foo", &active, &paths),
+            "Code:foo"
+        );
+    }
+
+    #[test]
+    fn unique_name_never_contains_slash_on_deep_collision() {
+        // Regression: Zellij rejects session names containing '/'. A deep
+        // collision must still yield a slash-free (valid) name.
+        let mut active = HashSet::new();
+        active.insert("x".to_string());
+        active.insert("a:x".to_string());
+        let mut paths = HashMap::new();
+        paths.insert("x".to_string(), "~/q/a/x".to_string());
+        paths.insert("a:x".to_string(), "~/p/a/x".to_string());
+
+        let name = unique_session_name("~/b/a/x", &active, &paths);
+        assert!(!name.contains('/'), "got {name:?}");
+        assert_eq!(name, "b:a:x");
+    }
+
+    #[test]
+    fn select_creates_session_named_by_basename() {
+        let mut state = picker_state_with_project("~/Projects/demo");
 
         let (_, actions) = do_select(&mut state).unwrap();
 
-        assert!(matches!(actions.as_slice(), [Action::CreateSession { .. }]));
+        // The primary create action is last; a record_session worker message
+        // precedes it (the path is known).
+        assert!(matches!(
+            actions.last(),
+            Some(Action::CreateSession { name, .. }) if name == "demo"
+        ));
+    }
+
+    #[test]
+    fn select_persists_session_path_and_last_session() {
+        let mut state = picker_state_with_project("~/Projects/demo");
+        state.current_session = Some("origin".to_string());
+
+        let (_, actions) = do_select(&mut state).unwrap();
+
+        // Records demo->path, marks `origin` as the last session, then creates.
+        let recorded = actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::PostToWorker(WorkerMessage::RecordSession { name, project_path, .. })
+                    if name == "demo" && project_path == "~/Projects/demo"
+            )
+        });
+        let last = actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::PostToWorker(WorkerMessage::SetLastSession { name, .. }) if name == "origin"
+            )
+        });
+        assert!(recorded, "expected a RecordSession action");
+        assert!(
+            last,
+            "expected a SetLastSession action for the leaving session"
+        );
+        assert!(matches!(actions.last(), Some(Action::CreateSession { .. })));
+    }
+
+    #[test]
+    fn orphan_switch_does_not_record_path() {
+        // Switching to an orphan session (no known path) records no path, but
+        // still marks the session we left.
+        let theme = Theme::default();
+        let mut state = AppState::new(vec![], theme);
+        state.screen = Screen::Sessions;
+        state.active_sessions.insert("orphan".to_string());
+        state.current_session = Some("here".to_string());
+        state.apply_search_filter();
+
+        let (_, actions) = do_select(&mut state).unwrap();
+
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, Action::PostToWorker(WorkerMessage::RecordSession { .. }))));
+        assert!(matches!(
+            actions.last(),
+            Some(Action::SwitchSession { name, .. }) if name == "orphan"
+        ));
     }
 
     #[test]
     fn select_records_session_path_for_disambiguation() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().to_str().unwrap().to_string();
-        let mut state = picker_state_with_project(&path);
+        let mut state = picker_state_with_project("~/Projects/demo");
 
         do_select(&mut state).unwrap();
 
-        assert_eq!(state.session_paths.get("demo"), Some(&path));
+        assert_eq!(
+            state.session_paths.get("demo"),
+            Some(&"~/Projects/demo".to_string())
+        );
     }
 
     #[test]
-    fn project_with_active_session_at_other_path_is_not_active() {
+    fn sessions_screen_lists_live_sessions_by_name() {
+        // The Sessions screen lists real sessions, independent of which
+        // directories were discovered. An orphan session with no matching
+        // directory still appears; a directory whose basename matches a session
+        // does not invent a bogus path.
         let theme = Theme::default();
-        let project_a = Project::new("/a/demo".to_string(), "demo".to_string());
-        let project_b = Project::new("/b/demo".to_string(), "demo".to_string());
-        let mut state = AppState::new(vec![project_a.clone(), project_b.clone()], theme);
-        state.active_sessions.insert("demo".to_string());
-        state
-            .session_paths
-            .insert("demo".to_string(), "/a/demo".to_string());
+        let project = Project::new("/x/mxalign/src/main".to_string(), "main".to_string());
+        let mut state = AppState::new(vec![project], theme);
+        state.screen = Screen::Sessions;
+        state.active_sessions.insert("main".to_string());
+        state.active_sessions.insert("orphan".to_string());
+        state.apply_search_filter();
 
-        assert!(state.project_has_active_session(&project_a));
-        assert!(!state.project_has_active_session(&project_b));
+        let names: Vec<&str> = state
+            .filtered_projects
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert!(names.contains(&"main"));
+        assert!(names.contains(&"orphan"));
+        // `main` is listed as a session, not bound to the random src/main dir.
+        let main_row = state
+            .filtered_projects
+            .iter()
+            .find(|p| p.name == "main")
+            .unwrap();
+        assert_eq!(main_row.path, "");
     }
 
     #[test]
-    fn unknown_session_falls_back_to_name_match() {
+    fn current_session_is_pinned_and_not_selectable() {
         let theme = Theme::default();
-        let project = Project::new("/some/demo".to_string(), "demo".to_string());
-        let mut state = AppState::new(vec![project.clone()], theme);
-        state.active_sessions.insert("demo".to_string());
+        let mut state = AppState::new(vec![], theme);
+        state.screen = Screen::Sessions;
+        state.active_sessions.insert("cur".to_string());
+        state.active_sessions.insert("other".to_string());
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
 
-        assert!(state.project_has_active_session(&project));
+        // Current pinned at index 0, selection starts below it.
+        assert_eq!(state.filtered_projects[0].name, "cur");
+        assert_eq!(state.selectable_start, 1);
+        state.reset_selection();
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("other")
+        );
     }
 
     #[test]
-    fn session_update_prunes_paths_for_dead_sessions() {
-        let dir = TempDir::new().unwrap();
-        let mut state = picker_state_with_project(dir.path().to_str().unwrap());
+    fn select_on_sessions_switches_by_exact_name() {
+        let theme = Theme::default();
+        let mut state = AppState::new(vec![], theme);
+        state.screen = Screen::Sessions;
+        state.active_sessions.insert("abc".to_string());
+        state.apply_search_filter();
+
+        let (_, actions) = do_select(&mut state).unwrap();
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::SwitchSession { name, .. }] if name == "abc"
+        ));
+    }
+
+    #[test]
+    fn session_update_does_not_prune_paths() {
+        // A SessionUpdate must never drop recorded paths, even for sessions
+        // absent from the (possibly transiently-incomplete) active list. Records
+        // are only removed on explicit kill.
+        let mut state = picker_state_with_project("~/Projects/demo");
         state
             .session_paths
             .insert("demo".to_string(), "/a/demo".to_string());
@@ -562,9 +801,72 @@ mod tests {
             active_sessions: HashSet::new(),
             current_session: None,
         };
-        handle_event(&mut state, &event).unwrap();
+        let (_, actions) = handle_event(&mut state, &event).unwrap();
 
-        assert!(state.session_paths.is_empty());
+        assert_eq!(
+            state.session_paths.get("demo").map(String::as_str),
+            Some("/a/demo")
+        );
+        // No worker sync/prune action is emitted on a plain session update.
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn loaded_paths_survive_incomplete_first_session_update() {
+        // Regression: reopening from a *different* session than the recorded one.
+        // The first auto SessionUpdate can carry only the current session; a
+        // retain-active prune would drop the just-loaded path. We don't prune on
+        // update, so it must survive.
+        let mut state = empty_state();
+
+        // Persisted record loads on open.
+        handle_event(
+            &mut state,
+            &Event::WorkerResponse(WorkerResponse::SessionsLoaded {
+                sessions: vec![("robocup:av".to_string(), "~/a/robocup/av".to_string())],
+                last_session: Some("robocup:av".to_string()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            state.session_paths.get("robocup:av").map(String::as_str),
+            Some("~/a/robocup/av")
+        );
+
+        // Incomplete first update: only the current session ("main").
+        let mut just_main = HashSet::new();
+        just_main.insert("main".to_string());
+        handle_event(
+            &mut state,
+            &Event::SessionUpdate {
+                active_sessions: just_main,
+                current_session: Some("main".to_string()),
+            },
+        )
+        .unwrap();
+        // The recorded path must NOT have been pruned.
+        assert_eq!(
+            state.session_paths.get("robocup:av").map(String::as_str),
+            Some("~/a/robocup/av"),
+            "incomplete update wrongly dropped a loaded path"
+        );
+
+        // Full update arrives; path still present.
+        let mut full = HashSet::new();
+        full.insert("main".to_string());
+        full.insert("robocup:av".to_string());
+        handle_event(
+            &mut state,
+            &Event::SessionUpdate {
+                active_sessions: full,
+                current_session: Some("main".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            state.session_paths.get("robocup:av").map(String::as_str),
+            Some("~/a/robocup/av")
+        );
     }
 
     #[test]
@@ -581,9 +883,15 @@ mod tests {
 
         let (_, actions) = do_kill(&mut state).unwrap();
 
+        // Kill drops the persisted record and kills the session.
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::PostToWorker(WorkerMessage::RemoveSessions { names, .. })
+                if names == &vec!["demo".to_string()]
+        )));
         assert!(matches!(
-            actions.as_slice(),
-            [Action::KillSession { name }] if name == "demo"
+            actions.last(),
+            Some(Action::KillSession { name }) if name == "demo"
         ));
         assert!(!state.session_paths.contains_key("demo"));
     }
@@ -697,14 +1005,5 @@ mod tests {
         assert_eq!(state.screen, Screen::Sessions);
         assert_eq!(state.query(), "");
         assert_eq!(state.selected_index, 0);
-    }
-
-    // Touch `fs` so the import matches the original test module surface.
-    #[test]
-    fn tempdir_path_is_usable() {
-        let dir = TempDir::new().unwrap();
-        let marker = dir.path().join(".keep");
-        fs::write(&marker, b"x").unwrap();
-        assert!(marker.exists());
     }
 }

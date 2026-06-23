@@ -74,10 +74,16 @@ pub struct DisplayItem {
     /// Whether this is the current active session.
     pub is_current_session: bool,
 
-    /// Character ranges to highlight (for fuzzy search matches).
+    /// Character ranges to highlight in the **name** column (fuzzy matches on
+    /// the Sessions screen).
     ///
     /// Each tuple is `(start_index, end_index)` in UTF-8 character indices.
     pub highlight_ranges: Vec<(usize, usize)>,
+
+    /// Character ranges to highlight in the **path** column (fuzzy matches on
+    /// the Picker screen, which searches by path). Indices are into the
+    /// displayed (possibly truncated) path string.
+    pub path_highlight_ranges: Vec<(usize, usize)>,
 }
 
 /// Header display information.

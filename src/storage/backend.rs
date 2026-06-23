@@ -92,13 +92,41 @@ pub trait Storage: Send {
     /// Returns an error if the read operation fails.
     fn get_all_sessions(&self) -> Result<Vec<SessionRecord>>;
 
-    /// Synchronizes stored sessions with currently active Zellij sessions.
+    /// Removes the named session records from storage.
     ///
-    /// Removes sessions that are no longer active and adds new ones. The exact
-    /// implementation strategy (clear+insert vs diff) is backend-specific.
+    /// Used when sessions are explicitly killed. We deliberately do **not** prune
+    /// records against a snapshot of "currently active" sessions: Zellij's
+    /// session list can arrive transiently incomplete (only the current session
+    /// until a full refresh lands), so a retain-active strategy would wipe live
+    /// sessions' recorded paths. Records for sessions that die while the plugin
+    /// is closed simply linger harmlessly until their name is reused.
     ///
     /// # Errors
     ///
-    /// Returns an error if the sync operation fails.
-    fn sync_sessions(&mut self, active_session_names: &[String]) -> Result<()>;
+    /// Returns an error if the write fails.
+    fn remove_sessions(&mut self, names: &[String]) -> Result<()>;
+
+    /// Records the directory a session was opened against, so the path survives
+    /// across plugin opens (the in-memory state is wiped every time the plugin
+    /// closes). Upserts by session name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write fails.
+    fn upsert_session(&mut self, name: &str, project_path: &str) -> Result<()>;
+
+    /// Records the name of the session the user most recently switched *away*
+    /// from, used to surface it first on the Sessions screen.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write fails.
+    fn set_last_session(&mut self, name: &str) -> Result<()>;
+
+    /// Returns the most recently switched-away-from session name, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read fails.
+    fn get_last_session(&self) -> Result<Option<String>>;
 }

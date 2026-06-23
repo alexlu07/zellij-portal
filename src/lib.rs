@@ -245,6 +245,12 @@ pub struct Config {
     /// Resolved at session-open time via [`infrastructure::layout::resolve_for`].
     /// If unset, an embedded built-in layout (single pane) is used.
     pub default_project_layout: Option<String>,
+
+    /// When `true`, each time the plugin opens it lazily renames the *current*
+    /// session to its path-disambiguated display name (the only session Zellij
+    /// permits renaming). Lets `zellij ls`/the status bar converge toward the
+    /// pretty names the plugin shows. Default: `false`.
+    pub lazy_rename: bool,
 }
 
 impl Default for Config {
@@ -256,6 +262,7 @@ impl Default for Config {
             theme_file: None,
             trace_level: None,
             default_project_layout: None,
+            lazy_rename: false,
         }
     }
 }
@@ -322,6 +329,9 @@ impl Config {
                 .get("default_project_layout")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            lazy_rename: config
+                .get("lazy_rename")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("true")),
         }
     }
 }

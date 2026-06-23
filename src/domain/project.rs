@@ -35,6 +35,16 @@ pub struct Project {
     pub name: String,
     pub last_accessed: i64,
     pub created_at: i64,
+
+    /// Optional label to render *instead of* `name`, without changing the
+    /// identity carried in `name`.
+    ///
+    /// The Sessions screen uses this to show a path-disambiguated session label
+    /// (e.g. `Code/foo`) while `name` keeps the real Zellij session name used to
+    /// switch/kill. `None` means "display `name` verbatim" (always the case for
+    /// picker directories).
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 
 impl Project {
@@ -65,7 +75,15 @@ impl Project {
             name,
             last_accessed: now,
             created_at: now,
+            display_name: None,
         }
+    }
+
+    /// The label to render for this row: the `display_name` override when set,
+    /// otherwise the identity `name`.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.name)
     }
 
     /// Returns a human-readable string describing how long ago the project was accessed.

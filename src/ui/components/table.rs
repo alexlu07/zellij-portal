@@ -132,7 +132,16 @@ fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) 
     let name_visual_len = item.name.len().min(35) + indicator_len;
     print!("{}", " ".repeat(37_usize.saturating_sub(name_visual_len)));
 
-    print!("{}", item.path);
+    if item.path_highlight_ranges.is_empty() {
+        print!("{}", item.path);
+    } else {
+        helpers::render_highlighted_text(
+            &item.path,
+            &item.path_highlight_ranges,
+            theme,
+            item.is_selected,
+        );
+    }
     let path_len = item.path.len();
 
     let line_len = 37 + path_len;

@@ -95,7 +95,10 @@ worker_message_builders! {
     load_projects(LoadProjects { with_sessions: bool }),
     update_frecency(UpdateFrecency { path: String }),
     add_projects_batch(AddProjectsBatch { projects: Vec<(String, String)> }),
-    sync_sessions(SyncSessions { active_sessions: Vec<String> }),
+    remove_sessions(RemoveSessions { names: Vec<String> }),
+    load_sessions(LoadSessions {}),
+    record_session(RecordSession { name: String, project_path: String }),
+    set_last_session(SetLastSession { name: String }),
 }
 
 /// Messages sent from the main thread to the worker thread.
@@ -135,10 +138,42 @@ pub enum WorkerMessage {
         trace_context: Option<TraceContext>,
     },
 
-    /// Synchronize the sessions table with active Zellij sessions.
-    SyncSessions {
-        /// Names of currently active Zellij sessions.
-        active_sessions: Vec<String>,
+    /// Remove the named session records (e.g. when a session is killed).
+    RemoveSessions {
+        /// Session names whose records should be dropped.
+        names: Vec<String>,
+
+        /// Trace context for linking spans across threads.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trace_context: Option<TraceContext>,
+    },
+
+    /// Load persisted session->path records and the last-session marker, so the
+    /// Sessions screen can show paths and disambiguated names immediately after
+    /// a fresh plugin open (before any new session is created this lifetime).
+    LoadSessions {
+        /// Trace context for linking spans across threads.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trace_context: Option<TraceContext>,
+    },
+
+    /// Persist the directory a session was opened against (upsert by name).
+    RecordSession {
+        /// Zellij session name.
+        name: String,
+
+        /// Directory the session was opened against (user-visible `~/...` form).
+        project_path: String,
+
+        /// Trace context for linking spans across threads.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trace_context: Option<TraceContext>,
+    },
+
+    /// Persist the name of the session the user most recently switched away from.
+    SetLastSession {
+        /// Zellij session name switched away from.
+        name: String,
 
         /// Trace context for linking spans across threads.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,6 +212,15 @@ pub enum WorkerResponse {
     SessionsSynced {
         /// Number of sessions synchronized.
         count: usize,
+    },
+
+    /// Persisted session records were loaded from storage.
+    SessionsLoaded {
+        /// `(session_name, project_path)` pairs recorded for known sessions.
+        sessions: Vec<(String, String)>,
+
+        /// The most recently switched-away-from session name, if any.
+        last_session: Option<String>,
     },
 
     /// An error occurred during the worker operation.

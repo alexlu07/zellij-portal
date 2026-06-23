@@ -34,6 +34,11 @@ struct StorageData {
     /// Active sessions linking session names to project paths.
     #[serde(default)]
     sessions: Vec<SessionRecord>,
+
+    /// Name of the session the user most recently switched away from. Surfaced
+    /// first on the Sessions screen so the common "toggle back" is one keystroke.
+    #[serde(default)]
+    last_session: Option<String>,
 }
 
 impl Default for StorageData {
@@ -42,6 +47,7 @@ impl Default for StorageData {
             version: 1,
             projects: HashMap::new(),
             sessions: Vec::new(),
+            last_session: None,
         }
     }
 }
@@ -326,36 +332,57 @@ impl Storage for JsonStorage {
         Ok(sessions)
     }
 
-    fn sync_sessions(&mut self, active_session_names: &[String]) -> Result<()> {
-        let _span = tracing::debug_span!(
-            "json_sync_sessions",
-            active_count = active_session_names.len()
-        )
-        .entered();
+    fn remove_sessions(&mut self, names: &[String]) -> Result<()> {
+        let _span =
+            tracing::debug_span!("json_remove_sessions", remove_count = names.len()).entered();
 
-        // Clear old sessions and rebuild from active list
-        self.data.sessions.clear();
+        let remove: std::collections::HashSet<&String> = names.iter().collect();
+        let before = self.data.sessions.len();
+        self.data
+            .sessions
+            .retain(|record| !remove.contains(&record.name));
 
-        // For each active session, try to find matching project
-        for session_name in active_session_names {
-            if let Some(project) = self
-                .data
-                .projects
-                .values()
-                .find(|p| p.name == *session_name)
-            {
-                self.data.sessions.push(SessionRecord {
-                    name: session_name.clone(),
-                    project_path: project.path.clone(),
-                });
-            }
+        if self.data.sessions.len() != before {
+            self.dirty = true;
+            self.save_to_file()?;
+        }
+
+        tracing::debug!(remaining = self.data.sessions.len(), "sessions removed");
+        Ok(())
+    }
+
+    fn upsert_session(&mut self, name: &str, project_path: &str) -> Result<()> {
+        let _span =
+            tracing::debug_span!("json_upsert_session", session = %name, path = %project_path)
+                .entered();
+
+        if let Some(record) = self.data.sessions.iter_mut().find(|r| r.name == name) {
+            project_path.clone_into(&mut record.project_path);
+        } else {
+            self.data
+                .sessions
+                .push(SessionRecord::new(name, project_path));
         }
 
         self.dirty = true;
         self.save_to_file()?;
-
-        tracing::debug!(synced_count = self.data.sessions.len(), "sessions synced");
         Ok(())
+    }
+
+    fn set_last_session(&mut self, name: &str) -> Result<()> {
+        let _span = tracing::debug_span!("json_set_last_session", session = %name).entered();
+
+        if self.data.last_session.as_deref() == Some(name) {
+            return Ok(());
+        }
+        self.data.last_session = Some(name.to_string());
+        self.dirty = true;
+        self.save_to_file()?;
+        Ok(())
+    }
+
+    fn get_last_session(&self) -> Result<Option<String>> {
+        Ok(self.data.last_session.clone())
     }
 }
 

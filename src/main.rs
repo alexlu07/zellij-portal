@@ -119,6 +119,12 @@ struct State {
     /// host paths before they're handed to Zellij APIs (which run outside
     /// the sandbox and don't perform tilde or `/host/` expansion).
     host_home: PathBuf,
+
+    /// When set, on each open the current session is renamed to its computed
+    /// path-disambiguated display name (the only session Zellij lets us rename),
+    /// so `zellij ls`/the status bar converge toward the pretty names over time.
+    /// Sourced from `Config::lazy_rename` (default off).
+    lazy_rename: bool,
 }
 
 impl Default for State {
@@ -131,6 +137,7 @@ impl Default for State {
             scan_depth: 4,
             default_project_layout: None,
             host_home: PathBuf::from("/"),
+            lazy_rename: false,
         }
     }
 }
@@ -197,6 +204,7 @@ impl ZellijPlugin for State {
         self.scan_depth = config.scan_depth;
         self.default_project_layout
             .clone_from(&config.default_project_layout);
+        self.lazy_rename = config.lazy_rename;
 
         let plugin_ids = get_plugin_ids();
         tracing::debug!(
@@ -277,8 +285,7 @@ impl ZellijPlugin for State {
                 return false;
             }
             zellij_tile::prelude::Event::PermissionRequestResult(permissions) => {
-                self.handle_permission_result(permissions);
-                return false;
+                return self.handle_permission_result(permissions);
             }
             _ => return false,
         };
@@ -290,10 +297,21 @@ impl ZellijPlugin for State {
                     should_render = should_render,
                     "event handled successfully"
                 );
+                // A switch/create/close tears the plugin down; don't try to
+                // rename the session we're leaving on the way out.
+                let leaving = actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        Action::SwitchSession { .. }
+                            | Action::CreateSession { .. }
+                            | Action::CloseFocus
+                    )
+                });
                 for a in actions {
                     self.execute_action(&a);
                 }
-                should_render
+                let renamed = !leaving && self.maybe_rename_current();
+                should_render || renamed
             }
             Err(e) => {
                 tracing::debug!(error = %e, "error handling event");
@@ -316,11 +334,16 @@ impl ZellijPlugin for State {
 }
 
 impl State {
-    /// Triggers filesystem scan for .git directories and .zessionizer marker files.
+    /// Triggers a filesystem scan listing every directory under the configured
+    /// scan paths (fzf-`Ctrl-T` style), so any directory can be turned into a
+    /// session -- not just Git repos.
+    ///
+    /// Prefers `fd` (respects `.gitignore`, skips hidden dirs and the noise
+    /// inside them) and falls back to `find` when `fd`/`fdfind` isn't on PATH.
+    /// The whole thing is run through `sh -c` so the fd-or-find choice happens
+    /// host-side in one command.
     fn trigger_filesystem_scan(&self) {
-        tracing::debug!(
-            "running find command to scan for .git directories and .zessionizer marker files"
-        );
+        tracing::debug!("running directory scan (fd with find fallback)");
 
         let max_depth = self.scan_depth.to_string();
 
@@ -330,27 +353,44 @@ impl State {
 
             tracing::debug!(scan_path = %scan_path, host_path = %host_path_str, "scanning path");
 
-            run_command(
-                &[
-                    "find",
-                    &host_path_str,
-                    "-maxdepth",
-                    &max_depth,
-                    "(",
-                    "-name",
-                    ".git",
-                    "-type",
-                    "d",
-                    "-o",
-                    "-name",
-                    ".zessionizer",
-                    "-type",
-                    "f",
-                    ")",
-                ],
-                BTreeMap::new(),
+            let quoted = shell_single_quote(&host_path_str);
+            let script = format!(
+                "if command -v fd >/dev/null 2>&1; then \
+                   fd --type d --absolute-path --max-depth {max_depth} . {quoted}; \
+                 elif command -v fdfind >/dev/null 2>&1; then \
+                   fdfind --type d --absolute-path --max-depth {max_depth} . {quoted}; \
+                 else \
+                   find {quoted} -maxdepth {max_depth} -type d \
+                     -not -path '*/.git/*' -not -path '*/node_modules/*'; \
+                 fi"
             );
+
+            run_command(&["sh", "-c", &script], BTreeMap::new());
         }
+    }
+
+    /// When `lazy_rename` is set, renames the current session to its
+    /// computed path-disambiguated display name (the only session Zellij lets us
+    /// rename). Idempotent and self-terminating: once renamed, the display name
+    /// equals the real name and this becomes a no-op.
+    ///
+    /// Returns whether a re-render is warranted.
+    fn maybe_rename_current(&mut self) -> bool {
+        if !self.lazy_rename {
+            return false;
+        }
+        let Some((old, new, path)) = self.app.pending_current_rename() else {
+            return false;
+        };
+
+        tracing::debug!(old = %old, new = %new, "renaming current session to its display name");
+        rename_session(&new);
+        // Re-key in-memory references before Zellij's next SessionUpdate (which
+        // carries the new name) so the path record isn't pruned as "dead".
+        self.app.apply_current_rename(&old, &new);
+        // Persist under the new name; the old record is pruned by the next sync.
+        self.post_worker_message(&WorkerMessage::record_session(new, path));
+        true
     }
 
     /// Gets a string name for a Zellij event for logging purposes.
@@ -396,31 +436,62 @@ impl State {
         Some(Event::Key(KeyPress { code, ctrl }))
     }
 
-    /// Handles permission request results.
-    fn handle_permission_result(&self, permissions: PermissionStatus) {
+    /// Handles permission request results. Returns whether the UI should
+    /// re-render.
+    fn handle_permission_result(&mut self, permissions: PermissionStatus) -> bool {
         match permissions {
             PermissionStatus::Granted => {
                 tracing::debug!("permissions granted - initializing plugin");
                 self.post_worker_message(&WorkerMessage::load_projects(false));
+                // Restore persisted session->path records and the last-session
+                // marker so paths and disambiguated names show immediately on a
+                // fresh open, before any session is created this lifetime.
+                self.post_worker_message(&WorkerMessage::load_sessions());
                 if !self.scan_paths.is_empty() {
                     tracing::debug!("triggering initial filesystem scan");
                     self.trigger_filesystem_scan();
                 }
 
-                // Prime Zellij's `peer_sessions_cache` before the first
-                // auto-emitted `SessionUpdate` arrives, so it already contains
-                // the full list rather than just the current session. This
-                // avoids the brief "only my own session" flash that would
-                // otherwise be visible until the first Timer tick replaces it.
-                if let Err(e) = get_session_list() {
-                    tracing::debug!(error = %e, "initial get_session_list failed; falling back to timer refresh");
-                }
-
                 tracing::debug!("arming session refresh timer");
                 set_timeout(Self::SESSION_REFRESH_INTERVAL_SECS);
+
+                // `get_session_list()` both primes Zellij's `peer_sessions_cache`
+                // (so subsequent auto-emitted `SessionUpdate`s carry the full
+                // list) *and* returns the current snapshot. Feed that snapshot
+                // straight through the handler so the full session list is shown
+                // immediately on open, instead of flashing "only my own session"
+                // until the first timer tick ~1s later.
+                match get_session_list() {
+                    Ok(snapshot) => {
+                        let event = Self::map_session_update_event(&snapshot.live_sessions);
+                        self.dispatch(&event)
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "initial get_session_list failed; falling back to timer refresh");
+                        false
+                    }
+                }
             }
             PermissionStatus::Denied => {
                 tracing::warn!("permissions denied - plugin functionality limited");
+                false
+            }
+        }
+    }
+
+    /// Runs an event through the library handler and executes the resulting
+    /// actions, returning whether the UI should re-render.
+    fn dispatch(&mut self, event: &Event) -> bool {
+        match handle_event(&mut self.app, event) {
+            Ok((should_render, actions)) => {
+                for a in actions {
+                    self.execute_action(&a);
+                }
+                should_render
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "error handling event");
+                false
             }
         }
     }
@@ -448,11 +519,10 @@ impl State {
 
     /// Maps run command result events to application events.
     ///
-    /// `find` runs as a host process, so its output paths are absolute host
-    /// paths (e.g. `/Users/alice/Git/foo/.git`). Convert each back to user
-    /// form before handing them to the handler so downstream `~/`-aware
-    /// helpers (`to_sandbox_path`, layout/worktree filesystem checks) work
-    /// uniformly.
+    /// The scan runs as a host process, so its output paths are absolute host
+    /// paths (e.g. `/Users/alice/Projects/foo`). Convert each back to user
+    /// form before handing them to the handler so downstream `~/`-aware helpers
+    /// work uniformly.
     fn map_command_result_event(
         &self,
         exit_code: Option<i32>,
@@ -463,20 +533,19 @@ impl State {
 
         if exit_code == Some(0) {
             let output = String::from_utf8(stdout).unwrap_or_default();
-            let git_dirs: Vec<String> = output
+            // `fd` appends a trailing slash to directory results; strip it so
+            // stored paths are clean and dedup by path works.
+            let directories: Vec<String> = output
                 .lines()
+                .map(|line| line.trim_end_matches('/'))
+                .filter(|line| !line.is_empty())
                 .map(|line| from_host_path(line, &self.host_home))
                 .collect();
-            tracing::debug!(
-                git_directory_count = git_dirs.len(),
-                "found git directories"
-            );
-            Event::ProjectsScanned {
-                git_directories: git_dirs,
-            }
+            tracing::debug!(directory_count = directories.len(), "found directories");
+            Event::ProjectsScanned { directories }
         } else {
             let error = String::from_utf8(stderr).unwrap_or_default();
-            tracing::debug!(error = %error, "find command failed");
+            tracing::debug!(error = %error, "directory scan failed");
             Event::ScanFailed { error }
         }
     }
@@ -578,8 +647,14 @@ impl State {
                     "opening session"
                 );
 
-                self.post_worker_message(&WorkerMessage::update_frecency(lossy.into_owned()));
-                self.post_worker_message(&WorkerMessage::load_projects(false));
+                // Orphan-session switches carry no directory; only bump frecency
+                // when we actually know the path.
+                if !lossy.is_empty() {
+                    self.post_worker_message(&WorkerMessage::update_frecency(
+                        lossy.clone().into_owned(),
+                    ));
+                    self.post_worker_message(&WorkerMessage::load_projects(false));
+                }
 
                 let layout_info = resolve_layout_info(resolved.as_deref(), &self.host_home);
                 switch_session_with_layout(Some(name), layout_info, Some(host_path));
@@ -596,6 +671,13 @@ impl State {
             }
         }
     }
+}
+
+/// Wraps `s` in single quotes for safe interpolation into a `sh -c` script,
+/// escaping any embedded single quotes (`'` -> `'\''`). Handles scan paths that
+/// contain spaces or shell metacharacters.
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Maps an optional layout file path (in user-visible `~/...` form) to
