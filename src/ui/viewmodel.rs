@@ -61,6 +61,7 @@ pub struct UIViewModel {
 /// Represents one row in the table view. Contains pre-computed highlight ranges
 /// for fuzzy match rendering.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // plain render DTO: independent row flags
 pub struct DisplayItem {
     /// Display name (project name or session name).
     pub name: String,
@@ -77,6 +78,10 @@ pub struct DisplayItem {
     /// Whether this session has a queued (not-yet-applied) rename. Rendered with
     /// a distinct marker so the previewed name is clearly pending.
     pub is_pending_rename: bool,
+
+    /// Whether to render a blank separator line above this row (used to set the
+    /// pinned current session apart from the results below it).
+    pub gap_before: bool,
 
     /// Character ranges to highlight in the **name** column (fuzzy matches on
     /// the Sessions screen).

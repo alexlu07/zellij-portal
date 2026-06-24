@@ -59,6 +59,13 @@ pub fn render_table_headers(row: usize, theme: &Theme) -> usize {
 pub fn render_table_rows(row: usize, items: &[DisplayItem], theme: &Theme, cols: usize) -> usize {
     let mut current_row = row;
     for item in items {
+        if item.gap_before {
+            // Blank separator line between the pinned current session and the
+            // results below it.
+            position_cursor(current_row, 1);
+            print!("{}", " ".repeat(cols));
+            current_row += 1;
+        }
         current_row = render_table_row(current_row, item, theme, cols);
     }
     current_row

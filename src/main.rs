@@ -382,18 +382,15 @@ impl State {
             return false;
         };
 
-        tracing::debug!(old = %r.old, new = %r.new, from_override = r.from_override, "renaming current session");
+        tracing::debug!(old = %r.old, new = %r.new, "renaming current session");
         rename_session(&r.new);
         // Re-key in-memory references before Zellij's next SessionUpdate (which
         // carries the new name) so the path record isn't pruned as "dead".
         self.app.apply_current_rename(&r.old, &r.new);
-        // A consumed custom override is dropped from the queue (in memory and on
-        // disk) so it doesn't re-fire on the next open.
-        if r.from_override {
-            self.app.pending_renames.remove(&r.path);
-            self.post_worker_message(&WorkerMessage::clear_pending_rename(r.path.clone()));
-        }
-        // Persist under the new name; the old record lingers harmlessly.
+        // Drop the now-stale old name->path record and persist the new one. Any
+        // custom-name override is intentionally *kept* so it keeps suppressing
+        // duplicate auto-disambiguation (it's idempotent once the name matches).
+        self.post_worker_message(&WorkerMessage::remove_sessions(vec![r.old.clone()]));
         self.post_worker_message(&WorkerMessage::record_session(r.new, r.path));
         true
     }

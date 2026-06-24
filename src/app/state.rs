@@ -146,9 +146,6 @@ pub struct LazyRename {
     pub new: String,
     /// The directory backing the session (for persistence).
     pub path: String,
-    /// Whether this came from a queued custom override (clear it once applied)
-    /// rather than duplicate auto-disambiguation.
-    pub from_override: bool,
 }
 
 impl AppState {
@@ -324,9 +321,10 @@ impl AppState {
         let mut scored: Vec<(Project, i64)> = Vec::new();
 
         for name in &self.active_sessions {
+            let is_current = current == Some(name);
             let path = self.session_paths.get(name).cloned().unwrap_or_default();
-            // A queued (not-yet-applied) rename shows its desired label instead
-            // of the path-disambiguated one, so the list previews the new name.
+            // A custom name (set via `gr`) shows its desired label instead of the
+            // path-disambiguated one, so the list previews the chosen name.
             let display = (!path.is_empty())
                 .then(|| self.pending_renames.get(&path))
                 .flatten()
@@ -335,13 +333,19 @@ impl AppState {
                     Clone::clone,
                 );
 
-            // Search matches against the *displayed* label.
-            let score = match matcher {
-                Some(m) => match Self::fuzzy_score(&display, tokens, m) {
-                    Some(s) => s,
-                    None => continue,
-                },
-                None => 0,
+            // The current session is always pinned (it never gets filtered out),
+            // so the user can always reach it for `gr`/`K`. Other rows are scored
+            // against the *displayed* label and dropped on no match.
+            let score = if is_current {
+                0
+            } else {
+                match matcher {
+                    Some(m) => match Self::fuzzy_score(&display, tokens, m) {
+                        Some(s) => s,
+                        None => continue,
+                    },
+                    None => 0,
+                }
             };
 
             let mut row = Project::new(path, name.clone());
@@ -349,7 +353,7 @@ impl AppState {
                 row.display_name = Some(display);
             }
 
-            if current == Some(name) {
+            if is_current {
                 current_rows.push(row);
             } else {
                 scored.push((row, score));
@@ -446,9 +450,17 @@ impl AppState {
             Screen::Picker => (self.filter_directories(&tokens, matcher.as_ref()), 0),
         };
 
+        // First population (e.g. the session list arriving on open) defaults the
+        // cursor to the first non-current row; once the list is non-empty,
+        // background re-filters preserve the user's current selection.
+        let was_empty = self.filtered_projects.is_empty();
         self.filtered_projects = filtered;
         self.selectable_start = selectable_start;
-        self.clamp_selection();
+        if was_empty {
+            self.reset_selection();
+        } else {
+            self.clamp_selection();
+        }
 
         tracing::debug!(
             filtered_count = self.filtered_projects.len(),
@@ -502,12 +514,13 @@ impl AppState {
     ///
     /// Gated by the [`lazy_rename`](Self::lazy_rename) master switch. Two
     /// sources, in priority order:
-    /// 1. A queued custom override for the current session's path (set by `gr`
-    ///    on this session while it was non-current) -- `from_override` is true so
-    ///    the caller clears it once applied.
+    /// 1. A custom name for the current session's path (set by `gr`). This is a
+    ///    persistent, user-chosen name; while one exists for the path it both
+    ///    drives the rename *and* suppresses duplicate auto-disambiguation (so
+    ///    dedup never reverts a name the user picked).
     /// 2. Duplicate auto-disambiguation (only when
-    ///    [`rename_duplicates`](Self::rename_duplicates) is on): the
-    ///    path-disambiguated minimal suffix.
+    ///    [`rename_duplicates`](Self::rename_duplicates) is on, and only when no
+    ///    custom name exists for the path): the path-disambiguated minimal suffix.
     ///
     /// In both cases the target is normalized to the slash-free form (Zellij
     /// rejects `/`) and skipped if empty, unchanged, or colliding with another
@@ -519,24 +532,25 @@ impl AppState {
         }
         let current = self.current_session.as_ref()?;
         let path = self.session_paths.get(current).cloned().unwrap_or_default();
+        if path.is_empty() {
+            return None;
+        }
 
-        // 1. Queued custom override (keyed by path).
-        if !path.is_empty() {
-            if let Some(label) = self.pending_renames.get(&path) {
-                let new = to_real_session_name(label.trim());
-                if self.rename_is_applicable(&new, current) {
-                    return Some(LazyRename {
-                        old: current.clone(),
-                        new,
-                        path,
-                        from_override: true,
-                    });
-                }
-            }
+        // 1. Custom name (keyed by path). Its presence suppresses dedup, applied
+        // or not -- a user-chosen name is never overridden.
+        if let Some(label) = self.pending_renames.get(&path) {
+            let new = to_real_session_name(label.trim());
+            return self
+                .rename_is_applicable(&new, current)
+                .then(|| LazyRename {
+                    old: current.clone(),
+                    new,
+                    path,
+                });
         }
 
         // 2. Duplicate auto-disambiguation.
-        if self.rename_duplicates && !path.is_empty() {
+        if self.rename_duplicates {
             let known_paths = self.active_session_paths();
             let new = to_real_session_name(&minimal_unique_suffix(&path, &known_paths));
             if self.rename_is_applicable(&new, current) {
@@ -544,7 +558,6 @@ impl AppState {
                     old: current.clone(),
                     new,
                     path,
-                    from_override: false,
                 });
             }
         }
@@ -629,7 +642,10 @@ impl AppState {
             };
         }
 
-        let available_rows = Self::calculate_available_rows(rows);
+        // The pinned current session contributes a blank separator line; reserve
+        // a row for it so the gap doesn't push content off the bottom.
+        let available_rows = Self::calculate_available_rows(rows)
+            .saturating_sub(usize::from(self.selectable_start > 0));
 
         let mut visible_start = self.selected_index.saturating_sub(available_rows / 2);
         let visible_end = (visible_start + available_rows).min(self.filtered_projects.len());
@@ -713,11 +729,19 @@ impl AppState {
             (None, _) => (Vec::new(), Vec::new()),
         };
 
-        // A queued (not-yet-applied) rename, keyed by path. The current session
-        // already shows its own marker, so don't double-mark it.
+        // A custom name whose rename hasn't landed yet (the real name still
+        // differs from the chosen label). The current session already shows its
+        // own marker, so don't double-mark it.
         let is_pending_rename = !is_current_session
             && !project.path.is_empty()
-            && self.pending_renames.contains_key(&project.path);
+            && self
+                .pending_renames
+                .get(&project.path)
+                .is_some_and(|label| to_real_session_name(label.trim()) != project.name);
+
+        // The first non-current row gets a blank line above it, visually
+        // separating the pinned current session from the results below.
+        let gap_before = self.selectable_start > 0 && absolute_idx == self.selectable_start;
 
         crate::ui::viewmodel::DisplayItem {
             name,
@@ -725,6 +749,7 @@ impl AppState {
             is_selected,
             is_current_session,
             is_pending_rename,
+            gap_before,
             highlight_ranges,
             path_highlight_ranges,
         }
@@ -961,7 +986,6 @@ mod tests {
         assert_eq!(r.new, "Projects:foo");
         assert!(!r.new.contains('/'));
         assert_eq!(r.path, "~/Projects/foo");
-        assert!(!r.from_override);
 
         state.apply_current_rename(&r.old, &r.new);
         assert_eq!(state.current_session.as_deref(), Some("Projects:foo"));
@@ -1010,9 +1034,8 @@ mod tests {
         let r = state.pending_current_rename().expect("override expected");
         assert_eq!(r.old, "foo");
         assert_eq!(r.new, "My:Thing"); // slash normalized
-        assert!(r.from_override);
 
-        // Master switch off => nothing applies, even with a queued override.
+        // Master switch off => nothing applies, even with a custom name.
         state.lazy_rename = false;
         assert!(state.pending_current_rename().is_none());
     }
@@ -1053,6 +1076,43 @@ mod tests {
         let target = state.rename_prompt.expect("prompt open");
         assert!(target.is_current);
         assert_eq!(target.name, "cur");
+    }
+
+    #[test]
+    fn custom_name_suppresses_duplicate_rename() {
+        // Two same-basename sessions would normally trigger dedup, but a custom
+        // name for the current session's path must suppress it -- otherwise dedup
+        // reverts the name the user picked via `gr`.
+        let mut state = sessions_state(&[("mycool", "~/Projects/foo"), ("Code:foo", "~/Code/foo")]);
+        state.current_session = Some("mycool".to_string());
+        state.lazy_rename = true;
+        state.rename_duplicates = true;
+        state
+            .pending_renames
+            .insert("~/Projects/foo".to_string(), "mycool".to_string());
+
+        // The custom name is already applied (real == label); dedup is suppressed
+        // so nothing wants to change.
+        assert!(state.pending_current_rename().is_none());
+    }
+
+    #[test]
+    fn current_session_stays_pinned_when_query_excludes_it() {
+        let mut state = sessions_state(&[("cur", ""), ("alpha", ""), ("beta", "")]);
+        state.current_session = Some("cur".to_string());
+        for ch in "alph".chars() {
+            state
+                .editor
+                .handle_key(crate::app::editor::KeyPress::ch(ch));
+        }
+        state.apply_search_filter();
+
+        // "cur" doesn't match "alph" but is still pinned at the top.
+        assert_eq!(state.filtered_projects[0].name, "cur");
+        assert_eq!(state.selectable_start, 1);
+        // Results below are filtered to the matching one.
+        assert!(state.filtered_projects.iter().any(|p| p.name == "alpha"));
+        assert!(!state.filtered_projects.iter().any(|p| p.name == "beta"));
     }
 
     #[test]

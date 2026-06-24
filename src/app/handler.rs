@@ -270,6 +270,20 @@ fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
             name: new_real.clone(),
         }];
         if !target.path.is_empty() {
+            // Persist the chosen name so it (a) survives reopen and (b) suppresses
+            // duplicate auto-disambiguation, which would otherwise revert it.
+            // Also drop the now-stale old name->path record and store the new one.
+            let label = state.query().trim().to_string();
+            state
+                .pending_renames
+                .insert(target.path.clone(), label.clone());
+            actions.push(Action::PostToWorker(WorkerMessage::set_pending_rename(
+                target.path.clone(),
+                label,
+            )));
+            actions.push(Action::PostToWorker(WorkerMessage::remove_sessions(vec![
+                target.name.clone(),
+            ])));
             actions.push(Action::PostToWorker(WorkerMessage::record_session(
                 new_real.clone(),
                 target.path.clone(),
@@ -473,15 +487,24 @@ fn do_kill(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
     tracing::debug!(session_name = %name, "killing session");
     // Drop the path record now (in-memory and persisted) so a same-named project
     // opened later doesn't inherit a stale path.
-    state.session_paths.remove(&name);
+    let path = state.session_paths.remove(&name);
 
-    Ok((
-        false,
-        vec![
-            Action::PostToWorker(WorkerMessage::remove_sessions(vec![name.clone()])),
-            Action::KillSession { name },
-        ],
-    ))
+    let mut actions = vec![Action::PostToWorker(WorkerMessage::remove_sessions(vec![
+        name.clone(),
+    ]))];
+
+    // Forget any custom name for this directory too, so recreating a session
+    // there starts from the plain basename rather than the killed session's name.
+    if let Some(path) = path.filter(|p| !p.is_empty()) {
+        if state.pending_renames.remove(&path).is_some() {
+            actions.push(Action::PostToWorker(WorkerMessage::clear_pending_rename(
+                path,
+            )));
+        }
+    }
+
+    actions.push(Action::KillSession { name });
+    Ok((false, actions))
 }
 
 #[allow(clippy::unnecessary_wraps)]
