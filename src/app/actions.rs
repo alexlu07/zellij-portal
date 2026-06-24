@@ -78,4 +78,15 @@ pub enum Action {
         /// Name of the session to terminate.
         name: String,
     },
+
+    /// Renames the **current** session (the one running the plugin).
+    ///
+    /// Zellij's `rename_session` only renames the current session, so this is
+    /// only emitted when the rename target is the current session. Renames of
+    /// other sessions are deferred via [`WorkerMessage::set_pending_rename`] and
+    /// applied lazily when that session next becomes current.
+    RenameSession {
+        /// The new (slash-free) real session name.
+        name: String,
+    },
 }

@@ -190,24 +190,31 @@ impl ZessionizerWorker {
         let result = self.get_storage().and_then(|storage| {
             let sessions = storage.get_all_sessions()?;
             let last_session = storage.get_last_session()?;
-            Ok((sessions, last_session))
+            let pending_renames = storage.get_all_pending_renames()?;
+            Ok((sessions, last_session, pending_renames))
         });
 
-        Self::handle_db_result("load sessions", result, |(records, last_session)| {
-            let sessions: Vec<(String, String)> = records
-                .into_iter()
-                .map(|r| (r.name, r.project_path))
-                .collect();
-            tracing::debug!(
-                session_count = sessions.len(),
-                last_session = ?last_session,
-                "sessions loaded from storage"
-            );
-            WorkerResponse::SessionsLoaded {
-                sessions,
-                last_session,
-            }
-        })
+        Self::handle_db_result(
+            "load sessions",
+            result,
+            |(records, last_session, pending_renames)| {
+                let sessions: Vec<(String, String)> = records
+                    .into_iter()
+                    .map(|r| (r.name, r.project_path))
+                    .collect();
+                tracing::debug!(
+                    session_count = sessions.len(),
+                    last_session = ?last_session,
+                    pending_rename_count = pending_renames.len(),
+                    "sessions loaded from storage"
+                );
+                WorkerResponse::SessionsLoaded {
+                    sessions,
+                    last_session,
+                    pending_renames,
+                }
+            },
+        )
     }
 
     /// Handles the `RecordSession` message (upsert a session->path record).
@@ -236,6 +243,32 @@ impl ZessionizerWorker {
         )
     }
 
+    /// Handles the `SetPendingRename` message (queue a deferred rename).
+    fn handle_set_pending_rename(&mut self, project_path: &str, name: &str) -> WorkerResponse {
+        Self::handle_db_result(
+            "set pending rename",
+            self.get_storage()
+                .and_then(|storage| storage.set_pending_rename(project_path, name)),
+            |()| {
+                tracing::debug!(path = %project_path, name = %name, "pending rename queued");
+                WorkerResponse::SessionsSynced { count: 1 }
+            },
+        )
+    }
+
+    /// Handles the `ClearPendingRename` message (drop an applied deferred rename).
+    fn handle_clear_pending_rename(&mut self, project_path: &str) -> WorkerResponse {
+        Self::handle_db_result(
+            "clear pending rename",
+            self.get_storage()
+                .and_then(|storage| storage.clear_pending_rename(project_path)),
+            |()| {
+                tracing::debug!(path = %project_path, "pending rename cleared");
+                WorkerResponse::SessionsSynced { count: 1 }
+            },
+        )
+    }
+
     /// Attaches the parent trace context from a message to the current thread.
     ///
     /// This function reconstructs the OpenTelemetry context from the serialized
@@ -255,7 +288,9 @@ impl ZessionizerWorker {
             | WorkerMessage::RemoveSessions { trace_context, .. }
             | WorkerMessage::LoadSessions { trace_context, .. }
             | WorkerMessage::RecordSession { trace_context, .. }
-            | WorkerMessage::SetLastSession { trace_context, .. } => trace_context,
+            | WorkerMessage::SetLastSession { trace_context, .. }
+            | WorkerMessage::SetPendingRename { trace_context, .. }
+            | WorkerMessage::ClearPendingRename { trace_context, .. } => trace_context,
         }
         .as_ref()?;
 
@@ -306,6 +341,14 @@ impl ZessionizerWorker {
             } => self.handle_record_session(&name, &project_path),
 
             WorkerMessage::SetLastSession { name, .. } => self.handle_set_last_session(&name),
+
+            WorkerMessage::SetPendingRename {
+                project_path, name, ..
+            } => self.handle_set_pending_rename(&project_path, &name),
+
+            WorkerMessage::ClearPendingRename { project_path, .. } => {
+                self.handle_clear_pending_rename(&project_path)
+            }
         }
     }
 }

@@ -17,7 +17,7 @@ use crate::app::editor::{Dir, EditorOutcome, KeyPress, ListCmd};
 use crate::app::modes::Screen;
 use crate::app::{Action, AppState};
 use crate::domain::error::Result;
-use crate::domain::SESSION_NAME_SEP;
+use crate::domain::{to_real_session_name, SESSION_NAME_SEP};
 use crate::infrastructure::from_sandbox_path;
 use crate::worker::{WorkerMessage, WorkerResponse};
 use std::collections::{HashMap, HashSet};
@@ -160,6 +160,13 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
 /// Routes a keypress through the search-bar editor and acts on the outcome.
 fn route_key(state: &mut AppState, key: KeyPress) -> Result<(bool, Vec<Action>)> {
     let outcome = state.editor.handle_key(key);
+
+    // While an inline rename prompt is open the bar is a name input, not a
+    // filter, so the editor's text edits must not re-run the search.
+    if state.rename_prompt.is_some() {
+        return route_key_rename(state, outcome);
+    }
+
     match outcome {
         EditorOutcome::Consumed { text_changed } => {
             if text_changed {
@@ -168,10 +175,12 @@ fn route_key(state: &mut AppState, key: KeyPress) -> Result<(bool, Vec<Action>)>
             }
             Ok((true, vec![]))
         }
-        // Noop and (for now) the rename command both do nothing; rename lands
-        // in B4.
-        EditorOutcome::Noop | EditorOutcome::ListCommand(ListCmd::RenameCurrent) => {
-            Ok((false, vec![]))
+        EditorOutcome::Noop => Ok((false, vec![])),
+        EditorOutcome::ListCommand(ListCmd::RenameCurrent) => {
+            // Opens an inline rename prompt for the highlighted session (or
+            // refuses with a hint); either way re-render.
+            state.begin_rename();
+            Ok((true, vec![]))
         }
         EditorOutcome::ListNav(Dir::Down) => {
             state.move_selection_down();
@@ -204,6 +213,95 @@ fn route_key(state: &mut AppState, key: KeyPress) -> Result<(bool, Vec<Action>)>
             }
         }
         EditorOutcome::ListCommand(ListCmd::Kill) => do_kill(state),
+    }
+}
+
+/// Routes a keypress while the inline rename prompt is open.
+///
+/// The editor still owns text editing (vim motions and all), but its outcomes
+/// mean different things here: `Enter` commits the rename, `Esc`-in-normal
+/// cancels, `Ctrl-c` closes the plugin. Text edits just re-render (no filtering),
+/// and list navigation/commands are inert.
+fn route_key_rename(state: &mut AppState, outcome: EditorOutcome) -> Result<(bool, Vec<Action>)> {
+    match outcome {
+        EditorOutcome::Consumed { .. } => {
+            // Typing a fresh name clears any prior rejection hint.
+            state.hint = None;
+            Ok((true, vec![]))
+        }
+        EditorOutcome::Select => commit_rename(state),
+        EditorOutcome::Close => Ok((false, vec![close_plugin(state)])),
+        EditorOutcome::Escape => {
+            state.cancel_rename();
+            Ok((true, vec![]))
+        }
+        EditorOutcome::Noop | EditorOutcome::ListNav(_) | EditorOutcome::ListCommand(_) => {
+            Ok((false, vec![]))
+        }
+    }
+}
+
+/// Commits the inline rename prompt.
+///
+/// The typed display label is normalized to a slash-free real name. An invalid
+/// name (empty, unchanged, or colliding with another live session) is rejected
+/// with a hint and the prompt stays open. Renaming the **current** session is
+/// applied immediately and then closes the plugin; renaming any other session is
+/// **queued** (keyed by path) and applied when that session next becomes current
+/// -- the plugin stays open so the pending marker is visible.
+#[allow(clippy::unnecessary_wraps)]
+fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
+    let Some(target) = state.rename_prompt.clone() else {
+        return Ok((false, vec![]));
+    };
+
+    let new_real = to_real_session_name(state.query().trim());
+
+    // `target.name` is itself in `active_sessions`, so an unchanged name is
+    // caught by the collision check too; spell both out for clarity.
+    if new_real.is_empty() || new_real == target.name || state.active_sessions.contains(&new_real) {
+        state.hint = Some("invalid name (empty, unchanged, or already taken)".to_string());
+        return Ok((true, vec![]));
+    }
+
+    if target.is_current {
+        // Immediate rename via Zellij's current-session API, then close.
+        let mut actions = vec![Action::RenameSession {
+            name: new_real.clone(),
+        }];
+        if !target.path.is_empty() {
+            actions.push(Action::PostToWorker(WorkerMessage::record_session(
+                new_real.clone(),
+                target.path.clone(),
+            )));
+        }
+        state.apply_current_rename(&target.name, &new_real);
+        actions.push(close_plugin(state));
+        Ok((false, actions))
+    } else {
+        // Deferred rename: only possible for a session whose directory we know
+        // (we match the queue by path on the next switch-in).
+        if target.path.is_empty() {
+            state.hint = Some("can't queue a rename for a path-less session".to_string());
+            return Ok((true, vec![]));
+        }
+        let label = state.query();
+        let label = label.trim().to_string();
+        state
+            .pending_renames
+            .insert(target.path.clone(), label.clone());
+        let action = Action::PostToWorker(WorkerMessage::set_pending_rename(
+            target.path.clone(),
+            label,
+        ));
+
+        // Back to the Sessions view; the row now previews the queued name.
+        state.rename_prompt = None;
+        state.hint = None;
+        state.editor.reset_normal();
+        state.apply_search_filter();
+        state.reset_selection();
+        Ok((true, vec![action]))
     }
 }
 
@@ -249,6 +347,15 @@ fn do_select(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
         tracing::debug!("no selectable row");
         return Ok((false, vec![]));
     };
+
+    // The current session is highlightable (so gr/K can target it) but switching
+    // to the session you're already in is a no-op.
+    if state.screen == Screen::Sessions
+        && state.current_session.as_deref() == Some(project.name.as_str())
+    {
+        tracing::debug!("select on current session is a no-op");
+        return Ok((false, vec![]));
+    }
 
     let action = match state.screen {
         Screen::Sessions => select_session(&project),
@@ -404,6 +511,7 @@ fn handle_worker_response(
         WorkerResponse::SessionsLoaded {
             sessions,
             last_session,
+            pending_renames,
         } => {
             state.last_session.clone_from(last_session);
             // Adopt every recorded path; rows are only ever built from
@@ -412,6 +520,11 @@ fn handle_worker_response(
             // harmless and just wait to be dropped.
             for (name, path) in sessions {
                 state.session_paths.insert(name.clone(), path.clone());
+            }
+            // Queued renames are keyed by path and applied when the backing
+            // session next becomes current (see `pending_current_rename`).
+            for (path, label) in pending_renames {
+                state.pending_renames.insert(path.clone(), label.clone());
             }
             state.apply_search_filter();
             Ok((true, vec![]))
@@ -752,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn current_session_is_pinned_and_not_selectable() {
+    fn current_session_pinned_cursor_starts_below_but_select_is_noop() {
         let theme = Theme::default();
         let mut state = AppState::new(vec![], theme);
         state.screen = Screen::Sessions;
@@ -761,7 +874,7 @@ mod tests {
         state.current_session = Some("cur".to_string());
         state.apply_search_filter();
 
-        // Current pinned at index 0, selection starts below it.
+        // Current pinned at index 0, cursor starts below it.
         assert_eq!(state.filtered_projects[0].name, "cur");
         assert_eq!(state.selectable_start, 1);
         state.reset_selection();
@@ -769,6 +882,13 @@ mod tests {
             state.selected_project().map(|p| p.name.as_str()),
             Some("other")
         );
+
+        // The current session is reachable (so gr/K can target it), but
+        // selecting it switches nowhere.
+        state.selected_index = 0;
+        let (render, actions) = do_select(&mut state).unwrap();
+        assert!(!render);
+        assert!(actions.is_empty());
     }
 
     #[test]
@@ -825,6 +945,7 @@ mod tests {
             &Event::WorkerResponse(WorkerResponse::SessionsLoaded {
                 sessions: vec![("robocup:av".to_string(), "~/a/robocup/av".to_string())],
                 last_session: Some("robocup:av".to_string()),
+                pending_renames: vec![],
             }),
         )
         .unwrap();

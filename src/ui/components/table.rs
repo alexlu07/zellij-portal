@@ -107,9 +107,18 @@ fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) 
         print!("{}", Theme::fg(&theme.colors.text_normal));
     }
 
-    if item.is_current_session {
+    // Row marker: "* " for the current session, "~ " for a queued (pending)
+    // rename. Mutually exclusive (a current row never shows pending).
+    let indicator = if item.is_current_session {
+        "* "
+    } else if item.is_pending_rename {
+        "~ "
+    } else {
+        ""
+    };
+    if !indicator.is_empty() {
         print!("{}", Theme::fg(&theme.colors.active_session_fg));
-        print!("* ");
+        print!("{indicator}");
         if item.is_selected {
             print!("{}", Theme::fg(&theme.colors.selection_fg));
         } else {
@@ -128,7 +137,7 @@ fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) 
         );
     }
 
-    let indicator_len = if item.is_current_session { 2 } else { 0 };
+    let indicator_len = indicator.chars().count();
     let name_visual_len = item.name.len().min(35) + indicator_len;
     print!("{}", " ".repeat(37_usize.saturating_sub(name_visual_len)));
 

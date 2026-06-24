@@ -53,14 +53,14 @@ pub struct AppState {
     /// Zero-based index of selected project within `filtered_projects`.
     pub selected_index: usize,
 
-    /// Index of the first *selectable* row in `filtered_projects`.
+    /// The row the cursor *defaults* to (on reset / re-filter).
     ///
-    /// On the Sessions screen the current session is pinned at index 0, marked,
-    /// and **not** selectable (there's no reason to switch to the session you're
-    /// already in), so `selectable_start` is `1` when the current session is
-    /// present in the filtered list and `0` otherwise. On the Picker screen it's
-    /// always `0`. Selection navigation and clamping stay within
-    /// `[selectable_start, len)`.
+    /// On the Sessions screen the current session is pinned at index 0 and
+    /// marked. It is reachable by the cursor (so `gr`/`K` can target it) but the
+    /// cursor doesn't *start* on it -- there's no reason to switch to the session
+    /// you're already in -- so `selectable_start` is `1` when the current session
+    /// is present and `0` otherwise. On the Picker screen it's always `0`.
+    /// Navigation itself cycles the full `[0, len)` range.
     pub selectable_start: usize,
 
     /// The persistent search-bar line editor (query text + vim mode).
@@ -93,6 +93,62 @@ pub struct AppState {
     /// the Sessions screen when the search bar is empty (the common "toggle
     /// back" is then a single `Enter`).
     pub last_session: Option<String>,
+
+    /// Queued deferred renames, keyed by project path -> desired display label.
+    ///
+    /// Set by `gr` on a *non-current* session (Zellij can only rename the
+    /// current session, so the rename is applied lazily when that session next
+    /// becomes current). Loaded from storage on open and persisted via the
+    /// worker.
+    pub pending_renames: HashMap<String, String>,
+
+    /// Active inline rename prompt, if any.
+    ///
+    /// When `Some`, the search bar is repurposed as a rename input pre-filled
+    /// with the target's display label; keystrokes edit the name rather than the
+    /// search query, and `Enter` commits (see the handler).
+    pub rename_prompt: Option<RenameTarget>,
+
+    /// Master switch: whether zessionizer may perform the lazy-rename hack at all
+    /// (renaming sessions on open via Zellij's current-session-only API). Gates
+    /// queued custom renames and duplicate auto-disambiguation. Sourced from
+    /// `Config::lazy_rename` (default on).
+    pub lazy_rename: bool,
+
+    /// Whether the current session is auto-renamed to its path-disambiguated
+    /// name on open. Requires [`lazy_rename`](Self::lazy_rename). Sourced from
+    /// `Config::rename_duplicates` (default off).
+    pub rename_duplicates: bool,
+
+    /// Transient one-line notice shown under the search bar (e.g. why a rename
+    /// was rejected). Cleared on the next screen transition.
+    pub hint: Option<String>,
+}
+
+/// The session targeted by an in-progress inline rename (`gr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameTarget {
+    /// The target's current real session name (identity for the rename).
+    pub name: String,
+    /// The directory the target was opened against (empty for orphans).
+    pub path: String,
+    /// Whether the target is the current session (immediate vs. deferred rename).
+    pub is_current: bool,
+}
+
+/// A rename of the current session that the runtime should apply now (via
+/// Zellij's `rename_session`), produced by [`AppState::pending_current_rename`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LazyRename {
+    /// The current real session name being renamed.
+    pub old: String,
+    /// The new (slash-free) real session name.
+    pub new: String,
+    /// The directory backing the session (for persistence).
+    pub path: String,
+    /// Whether this came from a queued custom override (clear it once applied)
+    /// rather than duplicate auto-disambiguation.
+    pub from_override: bool,
 }
 
 impl AppState {
@@ -114,39 +170,40 @@ impl AppState {
             session_paths: HashMap::new(),
             current_session: None,
             last_session: None,
+            pending_renames: HashMap::new(),
+            rename_prompt: None,
+            lazy_rename: false,
+            rename_duplicates: false,
+            hint: None,
         }
     }
 
-    /// Moves selection cursor down by one position, wrapping to the first
-    /// selectable row if at the end.
+    /// Moves selection cursor down by one position, wrapping to the top of the
+    /// list (including the pinned current session) at the end.
     ///
-    /// No-op when there are no selectable rows (empty list, or only the pinned
-    /// non-selectable current session).
+    /// No-op on an empty list.
     pub fn move_selection_down(&mut self) {
         let len = self.filtered_projects.len();
-        let start = self.selectable_start;
-        if len == 0 || start >= len {
+        if len == 0 {
             return;
         }
-        self.selected_index = if self.selected_index < start || self.selected_index >= len - 1 {
-            start
+        self.selected_index = if self.selected_index >= len - 1 {
+            0
         } else {
             self.selected_index + 1
         };
     }
 
-    /// Moves selection cursor up by one position, wrapping to the bottom if at
-    /// the first selectable row.
+    /// Moves selection cursor up by one position, wrapping to the bottom at the
+    /// top of the list (the pinned current session is reachable this way).
     ///
-    /// No-op when there are no selectable rows (empty list, or only the pinned
-    /// non-selectable current session).
+    /// No-op on an empty list.
     pub fn move_selection_up(&mut self) {
         let len = self.filtered_projects.len();
-        let start = self.selectable_start;
-        if len == 0 || start >= len {
+        if len == 0 {
             return;
         }
-        self.selected_index = if self.selected_index <= start {
+        self.selected_index = if self.selected_index == 0 {
             len - 1
         } else {
             self.selected_index - 1
@@ -268,7 +325,15 @@ impl AppState {
 
         for name in &self.active_sessions {
             let path = self.session_paths.get(name).cloned().unwrap_or_default();
-            let display = Self::session_display_name(name, &path, &known_paths);
+            // A queued (not-yet-applied) rename shows its desired label instead
+            // of the path-disambiguated one, so the list previews the new name.
+            let display = (!path.is_empty())
+                .then(|| self.pending_renames.get(&path))
+                .flatten()
+                .map_or_else(
+                    || Self::session_display_name(name, &path, &known_paths),
+                    Clone::clone,
+                );
 
             // Search matches against the *displayed* label.
             let score = match matcher {
@@ -392,24 +457,29 @@ impl AppState {
         );
     }
 
-    /// Clamps `selected_index` into `[selectable_start, len)`. When nothing is
-    /// selectable (empty list, or only the pinned current session), parks the
-    /// index at `len` so `selected_project()` returns `None`.
+    /// Clamps `selected_index` into `[0, len)`. On an empty list parks the index
+    /// at `0` so `selected_project()` returns `None`. Every row (including the
+    /// pinned current session) is reachable.
     fn clamp_selection(&mut self) {
         let len = self.filtered_projects.len();
-        if len == 0 || self.selectable_start >= len {
-            self.selected_index = self.selectable_start.min(len);
+        self.selected_index = if len == 0 {
+            0
         } else {
-            self.selected_index = self.selected_index.clamp(self.selectable_start, len - 1);
-        }
+            self.selected_index.min(len - 1)
+        };
     }
 
-    /// Resets the selection to the first selectable row.
+    /// Resets the selection to the default row -- the first non-current row when
+    /// a current session is pinned, else the top.
     ///
     /// Called when the query changes (telescope-style: each edit jumps the
     /// highlight back to the best match) and on screen switches.
     pub fn reset_selection(&mut self) {
-        self.selected_index = self.selectable_start.min(self.filtered_projects.len());
+        self.selected_index = if self.filtered_projects.is_empty() {
+            0
+        } else {
+            self.selectable_start.min(self.filtered_projects.len() - 1)
+        };
     }
 
     /// Resets the transient UI back to a fresh launch: empty search bar in
@@ -421,36 +491,108 @@ impl AppState {
     pub fn reset_view(&mut self) {
         self.editor.reset();
         self.screen = Screen::Sessions;
+        self.rename_prompt = None;
+        self.hint = None;
         self.apply_search_filter();
         self.reset_selection();
     }
 
-    /// Returns `(old_name, new_name, path)` when the current session's real name
-    /// differs from its computed display name, signalling that the runtime may
-    /// rename it (config-gated). Returns `None` when the current session has no
-    /// known path or already carries its disambiguated name.
+    /// Returns the rename the runtime should apply to the **current** session on
+    /// open (via Zellij's current-session-only `rename_session`), or `None`.
     ///
-    /// This is the only session Zellij lets us rename (the current one), so real
-    /// names converge toward their display names lazily, one open at a time.
+    /// Gated by the [`lazy_rename`](Self::lazy_rename) master switch. Two
+    /// sources, in priority order:
+    /// 1. A queued custom override for the current session's path (set by `gr`
+    ///    on this session while it was non-current) -- `from_override` is true so
+    ///    the caller clears it once applied.
+    /// 2. Duplicate auto-disambiguation (only when
+    ///    [`rename_duplicates`](Self::rename_duplicates) is on): the
+    ///    path-disambiguated minimal suffix.
+    ///
+    /// In both cases the target is normalized to the slash-free form (Zellij
+    /// rejects `/`) and skipped if empty, unchanged, or colliding with another
+    /// live session.
     #[must_use]
-    pub fn pending_current_rename(&self) -> Option<(String, String, String)> {
-        let current = self.current_session.as_ref()?;
-        let path = self.session_paths.get(current)?;
-        if path.is_empty() {
+    pub fn pending_current_rename(&self) -> Option<LazyRename> {
+        if !self.lazy_rename {
             return None;
         }
-        let known_paths = self.active_session_paths();
-        // Rename to the *valid* (slash-free) form; Zellij rejects `/` in names.
-        let new = to_real_session_name(&minimal_unique_suffix(path, &known_paths));
-        // Skip if there's nothing to do, or if the target name already belongs
-        // to another live session (the suffix is computed over paths only, so it
-        // can coincide with an orphan session's literal name) -- renaming onto an
-        // existing name would collide.
-        if new.is_empty() || &new == current || self.active_sessions.contains(&new) {
-            None
-        } else {
-            Some((current.clone(), new, path.clone()))
+        let current = self.current_session.as_ref()?;
+        let path = self.session_paths.get(current).cloned().unwrap_or_default();
+
+        // 1. Queued custom override (keyed by path).
+        if !path.is_empty() {
+            if let Some(label) = self.pending_renames.get(&path) {
+                let new = to_real_session_name(label.trim());
+                if self.rename_is_applicable(&new, current) {
+                    return Some(LazyRename {
+                        old: current.clone(),
+                        new,
+                        path,
+                        from_override: true,
+                    });
+                }
+            }
         }
+
+        // 2. Duplicate auto-disambiguation.
+        if self.rename_duplicates && !path.is_empty() {
+            let known_paths = self.active_session_paths();
+            let new = to_real_session_name(&minimal_unique_suffix(&path, &known_paths));
+            if self.rename_is_applicable(&new, current) {
+                return Some(LazyRename {
+                    old: current.clone(),
+                    new,
+                    path,
+                    from_override: false,
+                });
+            }
+        }
+
+        None
+    }
+
+    /// Whether renaming `current` to `new` is worth doing: non-empty, an actual
+    /// change, and not colliding with another live session.
+    fn rename_is_applicable(&self, new: &str, current: &str) -> bool {
+        !new.is_empty() && new != current && !self.active_sessions.contains(new)
+    }
+
+    /// Opens an inline rename prompt for the currently highlighted session,
+    /// pre-filled with its display label. Returns whether the prompt opened.
+    ///
+    /// Renaming a *non-current* session needs the lazy mechanism (Zellij only
+    /// renames the current session); with [`lazy_rename`](Self::lazy_rename) off
+    /// that's refused with a hint and the prompt doesn't open.
+    pub fn begin_rename(&mut self) -> bool {
+        let Some(target) = self.selected_project().cloned() else {
+            return false;
+        };
+        let is_current = self.current_session.as_deref() == Some(target.name.as_str());
+
+        if !is_current && !self.lazy_rename {
+            self.hint =
+                Some("lazy_rename is off — only the current session can be renamed".to_string());
+            return false;
+        }
+
+        self.editor.set_text(target.label());
+        self.rename_prompt = Some(RenameTarget {
+            name: target.name.clone(),
+            path: target.path.clone(),
+            is_current,
+        });
+        self.hint = None;
+        true
+    }
+
+    /// Cancels an in-progress rename prompt, returning to a clean Sessions view.
+    pub fn cancel_rename(&mut self) {
+        self.rename_prompt = None;
+        self.hint = None;
+        self.editor.reset_normal();
+        self.apply_search_filter();
+        self.reset_selection();
     }
 
     /// Applies a rename of `old` -> `new` to all in-memory session references
@@ -571,11 +713,18 @@ impl AppState {
             (None, _) => (Vec::new(), Vec::new()),
         };
 
+        // A queued (not-yet-applied) rename, keyed by path. The current session
+        // already shows its own marker, so don't double-mark it.
+        let is_pending_rename = !is_current_session
+            && !project.path.is_empty()
+            && self.pending_renames.contains_key(&project.path);
+
         crate::ui::viewmodel::DisplayItem {
             name,
             path,
             is_selected,
             is_current_session,
+            is_pending_rename,
             highlight_ranges,
             path_highlight_ranges,
         }
@@ -622,6 +771,11 @@ impl AppState {
     }
 
     fn compute_header(&self) -> crate::ui::viewmodel::HeaderInfo {
+        if let Some(target) = &self.rename_prompt {
+            return crate::ui::viewmodel::HeaderInfo {
+                title: format!(" Rename {} ", target.name),
+            };
+        }
         let (view_name, count) = match self.screen {
             Screen::Sessions => ("Sessions", self.filtered_projects.len()),
             Screen::Picker => ("New Session", self.filtered_projects.len()),
@@ -632,13 +786,24 @@ impl AppState {
     }
 
     fn compute_footer(&self) -> crate::ui::viewmodel::FooterInfo {
-        let keybindings = match self.editor.mode() {
+        // The rename prompt overrides the usual mode hints. Surface the `/`->`:`
+        // normalization note, plus any rejection hint.
+        if self.rename_prompt.is_some() {
+            let base = "RENAME  Enter: apply  Esc: cancel   ( / → : in names )".to_string();
+            let keybindings = match &self.hint {
+                Some(h) => format!("{base}   ⚠ {h}"),
+                None => base,
+            };
+            return crate::ui::viewmodel::FooterInfo { keybindings };
+        }
+
+        let mut keybindings = match self.editor.mode() {
             EditorMode::Insert => "INSERT  Esc: normal  Ctrl-c: close  Enter: select".to_string(),
             EditorMode::Visual => "VISUAL  d/c: edit  Esc: normal".to_string(),
             EditorMode::Replace => "REPLACE  Esc: normal".to_string(),
             EditorMode::Normal => match self.screen {
                 Screen::Sessions => {
-                    "NORMAL  j/k: nav  i: insert  n: new  K: kill  Enter: switch  Esc: quit"
+                    "NORMAL  j/k: nav  i: insert  n: new  gr: rename  K: kill  Enter: switch  Esc: quit"
                         .to_string()
                 }
                 Screen::Picker => {
@@ -647,11 +812,22 @@ impl AppState {
             },
         };
 
+        if let Some(h) = &self.hint {
+            keybindings = format!("{keybindings}   ⚠ {h}");
+        }
+
         crate::ui::viewmodel::FooterInfo { keybindings }
     }
 
     fn compute_search_bar(&self) -> crate::ui::viewmodel::SearchBarInfo {
         crate::ui::viewmodel::SearchBarInfo {
+            // The bar doubles as the rename input; relabel it so it's clear the
+            // text is a new name, not a filter.
+            prefix: if self.rename_prompt.is_some() {
+                " Rename: "
+            } else {
+                " Search: "
+            },
             query: self.editor.text(),
             cursor: self.editor.cursor(),
             block_cursor: self.editor.mode() != EditorMode::Insert,
@@ -774,15 +950,20 @@ mod tests {
     fn pending_rename_targets_disambiguated_current_name() {
         let mut state = sessions_state(&[("foo", "~/Projects/foo"), ("Code:foo", "~/Code/foo")]);
         state.current_session = Some("foo".to_string());
+        // Duplicate auto-disambiguation needs both the master switch and the
+        // duplicates flag.
+        state.lazy_rename = true;
+        state.rename_duplicates = true;
 
-        let (old, new, path) = state.pending_current_rename().expect("rename expected");
-        assert_eq!(old, "foo");
+        let r = state.pending_current_rename().expect("rename expected");
+        assert_eq!(r.old, "foo");
         // Valid (slash-free) rename target.
-        assert_eq!(new, "Projects:foo");
-        assert!(!new.contains('/'));
-        assert_eq!(path, "~/Projects/foo");
+        assert_eq!(r.new, "Projects:foo");
+        assert!(!r.new.contains('/'));
+        assert_eq!(r.path, "~/Projects/foo");
+        assert!(!r.from_override);
 
-        state.apply_current_rename(&old, &new);
+        state.apply_current_rename(&r.old, &r.new);
         assert_eq!(state.current_session.as_deref(), Some("Projects:foo"));
         assert_eq!(
             state.session_paths.get("Projects:foo").map(String::as_str),
@@ -797,7 +978,99 @@ mod tests {
     fn no_pending_rename_for_unique_basename() {
         let mut state = sessions_state(&[("foo", "~/Projects/foo")]);
         state.current_session = Some("foo".to_string());
+        state.lazy_rename = true;
+        state.rename_duplicates = true;
         // Real name already equals the minimal suffix ("foo").
         assert!(state.pending_current_rename().is_none());
+    }
+
+    #[test]
+    fn no_duplicate_rename_without_the_flag() {
+        // Master switch on but rename_duplicates off: no auto-disambiguation.
+        let mut state = sessions_state(&[("foo", "~/Projects/foo"), ("Code:foo", "~/Code/foo")]);
+        state.current_session = Some("foo".to_string());
+        state.lazy_rename = true;
+        state.rename_duplicates = false;
+        assert!(state.pending_current_rename().is_none());
+    }
+
+    #[test]
+    fn pending_override_applies_to_current_session() {
+        // A queued custom rename for the current session's path is applied even
+        // with rename_duplicates off (it's a separate, always-honored mechanism),
+        // as long as the master switch is on.
+        let mut state = sessions_state(&[("foo", "~/Projects/foo")]);
+        state.current_session = Some("foo".to_string());
+        state.lazy_rename = true;
+        state.rename_duplicates = false;
+        state
+            .pending_renames
+            .insert("~/Projects/foo".to_string(), "My/Thing".to_string());
+
+        let r = state.pending_current_rename().expect("override expected");
+        assert_eq!(r.old, "foo");
+        assert_eq!(r.new, "My:Thing"); // slash normalized
+        assert!(r.from_override);
+
+        // Master switch off => nothing applies, even with a queued override.
+        state.lazy_rename = false;
+        assert!(state.pending_current_rename().is_none());
+    }
+
+    #[test]
+    fn begin_rename_on_other_session_needs_lazy_rename() {
+        let mut state = sessions_state(&[("cur", ""), ("other", "~/p/other")]);
+        state.current_session = Some("cur".to_string());
+        state.lazy_rename = false;
+        state.apply_search_filter();
+        // Highlight "other" (first non-current row).
+        state.reset_selection();
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("other")
+        );
+
+        // Refused with a hint; no prompt opens.
+        assert!(!state.begin_rename());
+        assert!(state.rename_prompt.is_none());
+        assert!(state.hint.is_some());
+    }
+
+    #[test]
+    fn begin_rename_on_current_session_works_without_lazy_rename() {
+        let mut state = sessions_state(&[("cur", "~/p/cur")]);
+        state.current_session = Some("cur".to_string());
+        state.lazy_rename = false;
+        state.apply_search_filter();
+        // Only the current session exists; it's reachable.
+        state.reset_selection();
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("cur")
+        );
+
+        assert!(state.begin_rename());
+        let target = state.rename_prompt.expect("prompt open");
+        assert!(target.is_current);
+        assert_eq!(target.name, "cur");
+    }
+
+    #[test]
+    fn current_session_is_reachable_but_not_the_default() {
+        let mut state = sessions_state(&[("cur", ""), ("a", ""), ("b", "")]);
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+
+        // Pinned at the top, cursor starts below it.
+        assert_eq!(state.filtered_projects[0].name, "cur");
+        state.reset_selection();
+        assert_ne!(state.selected_index, 0);
+
+        // But navigating up from the first row reaches the current session.
+        state.move_selection_up();
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("cur")
+        );
     }
 }

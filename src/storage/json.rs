@@ -39,6 +39,12 @@ struct StorageData {
     /// first on the Sessions screen so the common "toggle back" is one keystroke.
     #[serde(default)]
     last_session: Option<String>,
+
+    /// Queued deferred session renames, keyed by project path -> desired display
+    /// label. Applied when the backing session next becomes current (Zellij only
+    /// renames the current session). Keyed by path because names change.
+    #[serde(default)]
+    pending_renames: HashMap<String, String>,
 }
 
 impl Default for StorageData {
@@ -48,6 +54,7 @@ impl Default for StorageData {
             projects: HashMap::new(),
             sessions: Vec::new(),
             last_session: None,
+            pending_renames: HashMap::new(),
         }
     }
 }
@@ -383,6 +390,48 @@ impl Storage for JsonStorage {
 
     fn get_last_session(&self) -> Result<Option<String>> {
         Ok(self.data.last_session.clone())
+    }
+
+    fn set_pending_rename(&mut self, project_path: &str, name: &str) -> Result<()> {
+        let _span =
+            tracing::debug_span!("json_set_pending_rename", path = %project_path, name = %name)
+                .entered();
+
+        if self
+            .data
+            .pending_renames
+            .get(project_path)
+            .map(String::as_str)
+            == Some(name)
+        {
+            return Ok(());
+        }
+        self.data
+            .pending_renames
+            .insert(project_path.to_string(), name.to_string());
+        self.dirty = true;
+        self.save_to_file()?;
+        Ok(())
+    }
+
+    fn clear_pending_rename(&mut self, project_path: &str) -> Result<()> {
+        let _span =
+            tracing::debug_span!("json_clear_pending_rename", path = %project_path).entered();
+
+        if self.data.pending_renames.remove(project_path).is_some() {
+            self.dirty = true;
+            self.save_to_file()?;
+        }
+        Ok(())
+    }
+
+    fn get_all_pending_renames(&self) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .data
+            .pending_renames
+            .iter()
+            .map(|(p, n)| (p.clone(), n.clone()))
+            .collect())
     }
 }
 

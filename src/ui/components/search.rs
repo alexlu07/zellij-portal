@@ -55,9 +55,6 @@ const SEARCH_BOX_MARGIN: usize = 5;
 /// let theme = Theme::default();
 /// let next_row = render_search_bar(1, &search, &theme, 80);
 /// ```
-/// Fixed prefix shown before the query inside the box.
-const SEARCH_PREFIX: &str = " Search: ";
-
 pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols: usize) -> usize {
     let box_width = cols.saturating_sub(SEARCH_BOX_MARGIN * 2);
     let inner_width = box_width.saturating_sub(2);
@@ -68,7 +65,7 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     print!("┌{}┐", "─".repeat(inner_width));
     print!("{}", Theme::reset());
 
-    let search_text = format!("{SEARCH_PREFIX}{}", search.query);
+    let search_text = format!("{}{}", search.prefix, search.query);
     let text_len = search_text.chars().count();
     let padding = inner_width.saturating_sub(text_len);
 
@@ -103,7 +100,7 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
 fn render_cursor(row: usize, search: &SearchBarInfo, inner_width: usize) {
     // First content column inside the box: MARGIN spaces, then the "│" border.
     let content_start = SEARCH_BOX_MARGIN + 2; // 1-indexed column of the first inner cell
-    let prefix_len = SEARCH_PREFIX.chars().count();
+    let prefix_len = search.prefix.chars().count();
 
     if let Some((start, end)) = search.selection {
         for idx in start..=end {

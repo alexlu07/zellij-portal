@@ -120,11 +120,12 @@ struct State {
     /// the sandbox and don't perform tilde or `/host/` expansion).
     host_home: PathBuf,
 
-    /// When set, on each open the current session is renamed to its computed
-    /// path-disambiguated display name (the only session Zellij lets us rename),
-    /// so `zellij ls`/the status bar converge toward the pretty names over time.
-    /// Sourced from `Config::lazy_rename` (default off).
-    lazy_rename: bool,
+    /// When set, hide all floating panes in the session being left, immediately
+    /// before every switch/create, so the floating-pane toggle doesn't stay "on"
+    /// in a session you return to. Sourced from `Config::hide_floating_panes`
+    /// (default off). The lazy-rename flags live on `AppState` (set via
+    /// `initialize`), since the rename decision is made in the library layer.
+    hide_floating_panes: bool,
 }
 
 impl Default for State {
@@ -137,7 +138,7 @@ impl Default for State {
             scan_depth: 4,
             default_project_layout: None,
             host_home: PathBuf::from("/"),
-            lazy_rename: false,
+            hide_floating_panes: false,
         }
     }
 }
@@ -204,7 +205,7 @@ impl ZellijPlugin for State {
         self.scan_depth = config.scan_depth;
         self.default_project_layout
             .clone_from(&config.default_project_layout);
-        self.lazy_rename = config.lazy_rename;
+        self.hide_floating_panes = config.hide_floating_panes;
 
         let plugin_ids = get_plugin_ids();
         tracing::debug!(
@@ -369,27 +370,31 @@ impl State {
         }
     }
 
-    /// When `lazy_rename` is set, renames the current session to its
-    /// computed path-disambiguated display name (the only session Zellij lets us
-    /// rename). Idempotent and self-terminating: once renamed, the display name
-    /// equals the real name and this becomes a no-op.
+    /// Applies any pending lazy rename to the current session (gated by the
+    /// `lazy_rename` master switch inside [`pending_current_rename`]): either a
+    /// queued custom override (from `gr` on this session while it was
+    /// non-current) or duplicate auto-disambiguation. Idempotent and
+    /// self-terminating: once applied, there's nothing left to do.
     ///
     /// Returns whether a re-render is warranted.
     fn maybe_rename_current(&mut self) -> bool {
-        if !self.lazy_rename {
-            return false;
-        }
-        let Some((old, new, path)) = self.app.pending_current_rename() else {
+        let Some(r) = self.app.pending_current_rename() else {
             return false;
         };
 
-        tracing::debug!(old = %old, new = %new, "renaming current session to its display name");
-        rename_session(&new);
+        tracing::debug!(old = %r.old, new = %r.new, from_override = r.from_override, "renaming current session");
+        rename_session(&r.new);
         // Re-key in-memory references before Zellij's next SessionUpdate (which
         // carries the new name) so the path record isn't pruned as "dead".
-        self.app.apply_current_rename(&old, &new);
-        // Persist under the new name; the old record is pruned by the next sync.
-        self.post_worker_message(&WorkerMessage::record_session(new, path));
+        self.app.apply_current_rename(&r.old, &r.new);
+        // A consumed custom override is dropped from the queue (in memory and on
+        // disk) so it doesn't re-fire on the next open.
+        if r.from_override {
+            self.app.pending_renames.remove(&r.path);
+            self.post_worker_message(&WorkerMessage::clear_pending_rename(r.path.clone()));
+        }
+        // Persist under the new name; the old record lingers harmlessly.
+        self.post_worker_message(&WorkerMessage::record_session(r.new, r.path));
         true
     }
 
@@ -656,6 +661,14 @@ impl State {
                     self.post_worker_message(&WorkerMessage::load_projects(false));
                 }
 
+                // Opt-in: clear floating panes in the session we're leaving so
+                // the toggle isn't left "on" when we return here later.
+                if self.hide_floating_panes {
+                    if let Err(e) = hide_floating_panes(None) {
+                        tracing::debug!(error = %e, "hide_floating_panes failed; continuing");
+                    }
+                }
+
                 let layout_info = resolve_layout_info(resolved.as_deref(), &self.host_home);
                 switch_session_with_layout(Some(name), layout_info, Some(host_path));
                 // Close (not hide) so reopening in any session starts fresh.
@@ -664,6 +677,12 @@ impl State {
             Action::KillSession { ref name } => {
                 tracing::debug!(session = %name, "killing session");
                 let _ = kill_sessions(&[name]);
+            }
+            Action::RenameSession { ref name } => {
+                // Zellij renames only the current session; the handler only emits
+                // this when the rename target is the current session.
+                tracing::debug!(session = %name, "renaming current session");
+                rename_session(name);
             }
             Action::PostToWorker(ref message) => {
                 tracing::debug!(message = ?message, "posting message to worker");

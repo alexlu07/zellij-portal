@@ -246,11 +246,25 @@ pub struct Config {
     /// If unset, an embedded built-in layout (single pane) is used.
     pub default_project_layout: Option<String>,
 
-    /// When `true`, each time the plugin opens it lazily renames the *current*
-    /// session to its path-disambiguated display name (the only session Zellij
-    /// permits renaming). Lets `zellij ls`/the status bar converge toward the
-    /// pretty names the plugin shows. Default: `false`.
+    /// Master switch for the lazy-rename hack: whether zessionizer is allowed to
+    /// rename sessions on open at all (via Zellij's current-session-only
+    /// `rename_session`). Gates *all* deferred renames -- both queued custom
+    /// renames of other sessions (`gr`) and the duplicate auto-disambiguation
+    /// below. When `false`, only the current session can be renamed, and only
+    /// immediately. Default: `true`.
     pub lazy_rename: bool,
+
+    /// When `true`, each time the plugin opens it auto-renames the *current*
+    /// session to its path-disambiguated display name, so same-basename sessions
+    /// converge toward distinct `zellij ls`/status-bar names over time. Requires
+    /// [`lazy_rename`](Self::lazy_rename). Default: `false`.
+    pub rename_duplicates: bool,
+
+    /// When `true`, hide all floating panes (`hide_floating_panes(None)`) in the
+    /// session being left, immediately before every switch/create. Avoids
+    /// leaving the floating-pane toggle "on" in a session you return to later.
+    /// Default: `false`.
+    pub hide_floating_panes: bool,
 }
 
 impl Default for Config {
@@ -262,7 +276,9 @@ impl Default for Config {
             theme_file: None,
             trace_level: None,
             default_project_layout: None,
-            lazy_rename: false,
+            lazy_rename: true,
+            rename_duplicates: false,
+            hide_floating_panes: false,
         }
     }
 }
@@ -329,8 +345,16 @@ impl Config {
                 .get("default_project_layout")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            // Master switch defaults ON: unset means the lazy-rename hack is
+            // allowed (only an explicit "false" disables it).
             lazy_rename: config
                 .get("lazy_rename")
+                .map_or(true, |s| s.trim().eq_ignore_ascii_case("true")),
+            rename_duplicates: config
+                .get("rename_duplicates")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("true")),
+            hide_floating_panes: config
+                .get("hide_floating_panes")
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("true")),
         }
     }
@@ -393,7 +417,10 @@ pub fn initialize(config: &Config) -> AppState {
         },
     );
 
-    AppState::new(vec![], theme)
+    let mut state = AppState::new(vec![], theme);
+    state.lazy_rename = config.lazy_rename;
+    state.rename_duplicates = config.rename_duplicates;
+    state
 }
 
 #[cfg(test)]
