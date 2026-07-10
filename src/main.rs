@@ -459,10 +459,28 @@ impl State {
         match permissions {
             PermissionStatus::Granted => {
                 tracing::debug!("permissions granted - initializing plugin");
+
+                // Prime state synchronously from the storage file (projects,
+                // session->path records, custom names, last-session marker).
+                // The worker thread's cold start can outlast the 1s timer
+                // fallback, which would un-gate the loading frame onto a
+                // pathless, unsorted list showing a lazily-renamed session's
+                // raw old name -- and delay the rename itself. Reading here
+                // makes the first frame and the rename check below correct
+                // immediately.
+                match zessionizer::worker::read_snapshot() {
+                    Ok((projects, sessions)) => {
+                        self.dispatch(&Event::WorkerResponse(projects));
+                        self.dispatch(&Event::WorkerResponse(sessions));
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "storage snapshot read failed; waiting on worker load");
+                    }
+                }
+
+                // The worker load still runs as reconciliation (and as the
+                // fallback when the snapshot read fails).
                 self.post_worker_message(&WorkerMessage::load_projects(false));
-                // Restore persisted session->path records and the last-session
-                // marker so paths and disambiguated names show immediately on a
-                // fresh open, before any session is created this lifetime.
                 self.post_worker_message(&WorkerMessage::load_sessions());
                 if !self.scan_paths.is_empty() {
                     tracing::debug!("triggering initial filesystem scan");
@@ -478,7 +496,7 @@ impl State {
                 // straight through the handler so the full session list is shown
                 // immediately on open, instead of flashing "only my own session"
                 // until the first timer tick ~1s later.
-                match get_session_list() {
+                let rendered = match get_session_list() {
                     Ok(snapshot) => {
                         let event = Self::map_session_update_event(&snapshot.live_sessions);
                         self.dispatch(&event)
@@ -487,7 +505,13 @@ impl State {
                         tracing::debug!(error = %e, "initial get_session_list failed; falling back to timer refresh");
                         false
                     }
-                }
+                };
+
+                // With paths and custom names primed above, a rename queued for
+                // this session applies right now instead of waiting on the
+                // worker round trip.
+                let renamed = self.maybe_rename_current();
+                rendered || renamed
             }
             PermissionStatus::Denied => {
                 tracing::warn!("permissions denied - plugin functionality limited");

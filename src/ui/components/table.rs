@@ -60,10 +60,10 @@ pub fn render_table_rows(row: usize, items: &[DisplayItem], theme: &Theme, cols:
     let mut current_row = row;
     for item in items {
         if item.gap_before {
-            // Dim horizontal rule between the pinned current session and the
-            // results below it.
+            // Horizontal rule between the pinned current session and the
+            // results below it, in the theme's border color.
             position_cursor(current_row, 1);
-            print!("{}{}", Theme::dim(), Theme::fg(&theme.colors.border));
+            print!("{}", Theme::fg(&theme.colors.border));
             print!("{}", "─".repeat(cols));
             print!("{}", Theme::reset());
             current_row += 1;

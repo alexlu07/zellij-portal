@@ -351,6 +351,48 @@ impl ZessionizerWorker {
     }
 }
 
+/// Synchronously reads the storage file and returns the same responses the
+/// worker would produce for `LoadProjects` + `LoadSessions`.
+///
+/// The worker thread's cold start can take long enough that the plugin's 1s
+/// timer fallback un-gates the "loading" frame first, exposing a pathless,
+/// unsorted session list (and delaying any lazy rename until the worker
+/// responds). The plugin calls this at open -- on the main thread, where the
+/// same storage file is mounted -- to prime its state immediately; the worker's
+/// own load responses arrive later and reconcile.
+///
+/// # Errors
+///
+/// Returns an error if the storage file exists but can't be read or parsed.
+pub fn read_snapshot() -> Result<(WorkerResponse, WorkerResponse)> {
+    let path = paths::get_data_dir().join("projects.json");
+    let storage = JsonStorage::new(path)?;
+
+    let mut records = storage.get_all_projects()?;
+    sort_by_frecency(&mut records);
+    let projects = records
+        .into_iter()
+        .map(ZessionizerWorker::project_record_to_project)
+        .collect();
+
+    let sessions = storage
+        .get_all_sessions()?
+        .into_iter()
+        .map(|r| (r.name, r.project_path))
+        .collect();
+    let last_session = storage.get_last_session()?;
+    let pending_renames = storage.get_all_pending_renames()?;
+
+    Ok((
+        WorkerResponse::ProjectsLoaded { projects },
+        WorkerResponse::SessionsLoaded {
+            sessions,
+            last_session,
+            pending_renames,
+        },
+    ))
+}
+
 /// Initializes tracing for the worker thread.
 ///
 /// Sets up the same tracing configuration as the main thread, ensuring logs
