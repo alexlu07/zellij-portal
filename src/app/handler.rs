@@ -247,8 +247,13 @@ fn route_key_rename(state: &mut AppState, outcome: EditorOutcome) -> Result<(boo
 /// name (empty, unchanged, or colliding with another live session) is rejected
 /// with a hint and the prompt stays open. Renaming the **current** session is
 /// applied immediately and then closes the plugin; renaming any other session is
-/// **queued** (keyed by path) and applied when that session next becomes current
-/// -- the plugin stays open so the pending marker is visible.
+/// **queued** and applied when that session next becomes current -- the plugin
+/// stays open so the pending marker is visible.
+///
+/// The queue key is the session's identity: its backing directory when known
+/// (stable across renames), else its current name -- the best a path-less
+/// orphan has, at the cost that the queued rename is dropped if the session is
+/// renamed externally first.
 #[allow(clippy::unnecessary_wraps)]
 fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
     let Some(target) = state.rename_prompt.clone() else {
@@ -264,23 +269,35 @@ fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
         return Ok((true, vec![]));
     }
 
+    let label = state.query().trim().to_string();
+
     if target.is_current {
         // Immediate rename via Zellij's current-session API, then close.
         let mut actions = vec![Action::RenameSession {
             name: new_real.clone(),
         }];
-        if !target.path.is_empty() {
-            // Persist the chosen name so it (a) survives reopen and (b) suppresses
-            // duplicate auto-disambiguation, which would otherwise revert it.
-            // Also drop the now-stale old name->path record and store the new one.
-            let label = state.query().trim().to_string();
-            state
-                .pending_renames
-                .insert(target.path.clone(), label.clone());
-            actions.push(Action::PostToWorker(WorkerMessage::set_pending_rename(
-                target.path.clone(),
-                label,
+        state.apply_current_rename(&target.name, &new_real);
+        // Persist the chosen name so it (a) survives reopen and (b) suppresses
+        // duplicate auto-disambiguation, which would otherwise revert it. For an
+        // orphan the identity key is the name we just renamed *to*; inserted
+        // after `apply_current_rename` so this label wins over any mirrored
+        // stale one.
+        let key = if target.path.is_empty() {
+            new_real.clone()
+        } else {
+            target.path.clone()
+        };
+        state.pending_renames.insert(key.clone(), label.clone());
+        actions.push(Action::PostToWorker(WorkerMessage::set_pending_rename(
+            key, label,
+        )));
+        if target.path.is_empty() {
+            // Any queued rename was keyed by the old name; it's consumed now.
+            actions.push(Action::PostToWorker(WorkerMessage::clear_pending_rename(
+                target.name.clone(),
             )));
+        } else {
+            // Drop the now-stale old name->path record and store the new one.
             actions.push(Action::PostToWorker(WorkerMessage::remove_sessions(vec![
                 target.name.clone(),
             ])));
@@ -289,25 +306,17 @@ fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
                 target.path.clone(),
             )));
         }
-        state.apply_current_rename(&target.name, &new_real);
         actions.push(close_plugin(state));
         Ok((false, actions))
     } else {
-        // Deferred rename: only possible for a session whose directory we know
-        // (we match the queue by path on the next switch-in).
-        if target.path.is_empty() {
-            state.hint = Some("can't queue a rename for a path-less session".to_string());
-            return Ok((true, vec![]));
-        }
-        let label = state.query();
-        let label = label.trim().to_string();
-        state
-            .pending_renames
-            .insert(target.path.clone(), label.clone());
-        let action = Action::PostToWorker(WorkerMessage::set_pending_rename(
-            target.path.clone(),
-            label,
-        ));
+        // Deferred rename, applied when the target next becomes current.
+        let key = if target.path.is_empty() {
+            target.name.clone()
+        } else {
+            target.path.clone()
+        };
+        state.pending_renames.insert(key.clone(), label.clone());
+        let action = Action::PostToWorker(WorkerMessage::set_pending_rename(key, label));
 
         // Back to the Sessions view; the row now previews the queued name.
         state.rename_prompt = None;
@@ -493,14 +502,16 @@ fn do_kill(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
         name.clone(),
     ]))];
 
-    // Forget any custom name for this directory too, so recreating a session
-    // there starts from the plain basename rather than the killed session's name.
-    if let Some(path) = path.filter(|p| !p.is_empty()) {
-        if state.pending_renames.remove(&path).is_some() {
-            actions.push(Action::PostToWorker(WorkerMessage::clear_pending_rename(
-                path,
-            )));
-        }
+    // Forget any custom name for this session too, so recreating one at the
+    // same identity (directory, or name for orphans) starts from the plain
+    // basename rather than the killed session's name.
+    let key = path
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| name.clone());
+    if state.pending_renames.remove(&key).is_some() {
+        actions.push(Action::PostToWorker(WorkerMessage::clear_pending_rename(
+            key,
+        )));
     }
 
     actions.push(Action::KillSession { name });
@@ -515,7 +526,15 @@ fn handle_worker_response(
     match response {
         WorkerResponse::ProjectsLoaded { projects }
         | WorkerResponse::ProjectsBatchAdded { projects, .. } => {
+            // Mark loaded even when unchanged, so the initial "loading" frame
+            // clears once both projects and sessions have arrived.
+            let became_ready = !state.projects_loaded;
+            state.projects_loaded = true;
             if &state.projects == projects {
+                // Still re-render if this completed the initial load.
+                if became_ready && !state.is_loading() {
+                    return Ok((true, vec![]));
+                }
                 tracing::debug!("projects unchanged, skipping render");
                 Ok((false, vec![]))
             } else {
@@ -536,6 +555,7 @@ fn handle_worker_response(
             last_session,
             pending_renames,
         } => {
+            state.sessions_loaded = true;
             state.last_session.clone_from(last_session);
             // Adopt every recorded path; rows are only ever built from
             // `active_sessions`, and the next `SessionUpdate` prunes
@@ -1038,6 +1058,52 @@ mod tests {
             Some(Action::KillSession { name }) if name == "demo"
         ));
         assert!(!state.session_paths.contains_key("demo"));
+    }
+
+    #[test]
+    fn rename_orphan_session_queues_by_name() {
+        // A non-current, path-less session is renamable: the custom name is
+        // queued under its current name (the only identity an orphan has).
+        let mut state = empty_state();
+        state.lazy_rename = true;
+        state.active_sessions.insert("cur".to_string());
+        state.active_sessions.insert("other".to_string());
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+
+        // Esc -> normal; the cursor defaults to the orphan (first non-current).
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("other")
+        );
+
+        // gr opens the prompt; type a new name and commit.
+        handle_event(&mut state, &Event::Key(KeyPress::ch('g'))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('r'))).unwrap();
+        assert!(state.rename_prompt.is_some());
+        state.editor.set_text("fancy");
+        let (_, actions) =
+            handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Enter))).unwrap();
+
+        // Queued in memory (name-keyed) and persisted; prompt closed.
+        assert_eq!(
+            state.pending_renames.get("other").map(String::as_str),
+            Some("fancy")
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::PostToWorker(WorkerMessage::SetPendingRename { key, name, .. })
+                if key == "other" && name == "fancy"
+        )));
+        assert!(state.rename_prompt.is_none());
+        // The row now previews the queued name.
+        let row = state
+            .filtered_projects
+            .iter()
+            .find(|p| p.name == "other")
+            .unwrap();
+        assert_eq!(row.label(), "fancy");
     }
 
     #[test]

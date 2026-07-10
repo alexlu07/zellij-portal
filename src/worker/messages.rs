@@ -99,8 +99,8 @@ worker_message_builders! {
     load_sessions(LoadSessions {}),
     record_session(RecordSession { name: String, project_path: String }),
     set_last_session(SetLastSession { name: String }),
-    set_pending_rename(SetPendingRename { project_path: String, name: String }),
-    clear_pending_rename(ClearPendingRename { project_path: String }),
+    set_pending_rename(SetPendingRename { key: String, name: String }),
+    clear_pending_rename(ClearPendingRename { key: String }),
 }
 
 /// Messages sent from the main thread to the worker thread.
@@ -182,11 +182,12 @@ pub enum WorkerMessage {
         trace_context: Option<TraceContext>,
     },
 
-    /// Queue a deferred rename of the session backing `project_path` to the
-    /// display label `name`, applied when that session next becomes current.
+    /// Persist a custom session name under its identity key, applied lazily
+    /// when that session next becomes current.
     SetPendingRename {
-        /// Project path the target session was opened against.
-        project_path: String,
+        /// The session's identity: the directory it was opened against, or its
+        /// current name for path-less orphans.
+        key: String,
 
         /// Desired display label (slash form; normalized to `:` at apply time).
         name: String,
@@ -196,10 +197,11 @@ pub enum WorkerMessage {
         trace_context: Option<TraceContext>,
     },
 
-    /// Drop the queued rename for `project_path` once it has been applied.
+    /// Drop the custom name stored under `key` (killed session, or an orphan's
+    /// consumed name-keyed entry).
     ClearPendingRename {
-        /// Project path whose queued rename should be cleared.
-        project_path: String,
+        /// Identity key whose custom name should be cleared.
+        key: String,
 
         /// Trace context for linking spans across threads.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,7 +250,8 @@ pub enum WorkerResponse {
         /// The most recently switched-away-from session name, if any.
         last_session: Option<String>,
 
-        /// Queued deferred renames as `(project_path, display_label)` pairs.
+        /// Stored custom names as `(identity_key, display_label)` pairs, where
+        /// the key is a directory path or an orphan's session name.
         pending_renames: Vec<(String, String)>,
     },
 

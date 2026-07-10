@@ -130,25 +130,26 @@ pub trait Storage: Send {
     /// Returns an error if the read fails.
     fn get_last_session(&self) -> Result<Option<String>>;
 
-    /// Queues a deferred rename of the session backing `project_path` to the
-    /// display label `name` (slash form; `/` is normalized to `:` at apply
-    /// time). Keyed by path because session *names* change. Applied the next
+    /// Persists a custom session name: identity `key` -> display label `name`
+    /// (slash form; `/` is normalized to `:` at apply time). The key is the
+    /// directory the session was opened against (stable across renames), or the
+    /// session's current name for path-less orphans. Applied lazily the next
     /// time that session becomes current (see the lazy-rename hack). Upserts.
     ///
     /// # Errors
     ///
     /// Returns an error if the write fails.
-    fn set_pending_rename(&mut self, project_path: &str, name: &str) -> Result<()>;
+    fn set_pending_rename(&mut self, key: &str, name: &str) -> Result<()>;
 
-    /// Drops the queued rename for `project_path` (called once it has been
-    /// applied). No-op if none is queued.
+    /// Drops the custom name stored under `key` (killed session, or an
+    /// orphan's consumed name-keyed entry). No-op if none is stored.
     ///
     /// # Errors
     ///
     /// Returns an error if the write fails.
-    fn clear_pending_rename(&mut self, project_path: &str) -> Result<()>;
+    fn clear_pending_rename(&mut self, key: &str) -> Result<()>;
 
-    /// Returns all queued renames as `(project_path, display_label)` pairs.
+    /// Returns all stored custom names as `(identity_key, display_label)` pairs.
     ///
     /// # Errors
     ///

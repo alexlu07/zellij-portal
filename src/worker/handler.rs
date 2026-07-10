@@ -243,27 +243,27 @@ impl ZessionizerWorker {
         )
     }
 
-    /// Handles the `SetPendingRename` message (queue a deferred rename).
-    fn handle_set_pending_rename(&mut self, project_path: &str, name: &str) -> WorkerResponse {
+    /// Handles the `SetPendingRename` message (persist a custom session name).
+    fn handle_set_pending_rename(&mut self, key: &str, name: &str) -> WorkerResponse {
         Self::handle_db_result(
             "set pending rename",
             self.get_storage()
-                .and_then(|storage| storage.set_pending_rename(project_path, name)),
+                .and_then(|storage| storage.set_pending_rename(key, name)),
             |()| {
-                tracing::debug!(path = %project_path, name = %name, "pending rename queued");
+                tracing::debug!(key = %key, name = %name, "pending rename queued");
                 WorkerResponse::SessionsSynced { count: 1 }
             },
         )
     }
 
-    /// Handles the `ClearPendingRename` message (drop an applied deferred rename).
-    fn handle_clear_pending_rename(&mut self, project_path: &str) -> WorkerResponse {
+    /// Handles the `ClearPendingRename` message (drop a stored custom name).
+    fn handle_clear_pending_rename(&mut self, key: &str) -> WorkerResponse {
         Self::handle_db_result(
             "clear pending rename",
             self.get_storage()
-                .and_then(|storage| storage.clear_pending_rename(project_path)),
+                .and_then(|storage| storage.clear_pending_rename(key)),
             |()| {
-                tracing::debug!(path = %project_path, "pending rename cleared");
+                tracing::debug!(key = %key, "pending rename cleared");
                 WorkerResponse::SessionsSynced { count: 1 }
             },
         )
@@ -342,13 +342,11 @@ impl ZessionizerWorker {
 
             WorkerMessage::SetLastSession { name, .. } => self.handle_set_last_session(&name),
 
-            WorkerMessage::SetPendingRename {
-                project_path, name, ..
-            } => self.handle_set_pending_rename(&project_path, &name),
-
-            WorkerMessage::ClearPendingRename { project_path, .. } => {
-                self.handle_clear_pending_rename(&project_path)
+            WorkerMessage::SetPendingRename { key, name, .. } => {
+                self.handle_set_pending_rename(&key, &name)
             }
+
+            WorkerMessage::ClearPendingRename { key, .. } => self.handle_clear_pending_rename(&key),
         }
     }
 }

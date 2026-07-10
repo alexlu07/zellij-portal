@@ -79,7 +79,7 @@ pub struct DisplayItem {
     /// a distinct marker so the previewed name is clearly pending.
     pub is_pending_rename: bool,
 
-    /// Whether to render a blank separator line above this row (used to set the
+    /// Whether to render a dim horizontal rule above this row (used to set the
     /// pinned current session apart from the results below it).
     pub gap_before: bool,
 

@@ -37,6 +37,7 @@ use std::collections::{HashMap, HashSet};
 /// the search-bar editor, and screen. Mutated by the event handler in response
 /// to user input and system events. View models are computed on-demand.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent feature/readiness flags
 pub struct AppState {
     /// Master list of all projects loaded from storage.
     ///
@@ -94,12 +95,17 @@ pub struct AppState {
     /// back" is then a single `Enter`).
     pub last_session: Option<String>,
 
-    /// Queued deferred renames, keyed by project path -> desired display label.
+    /// Persistent custom session names, set by `gr`: identity key -> chosen
+    /// display label (slash form). The key is [`identity_key`](Self::identity_key)
+    /// -- the session's backing directory when known, else its current name
+    /// (the best identity a path-less orphan has).
     ///
-    /// Set by `gr` on a *non-current* session (Zellij can only rename the
-    /// current session, so the rename is applied lazily when that session next
-    /// becomes current). Loaded from storage on open and persisted via the
-    /// worker.
+    /// Zellij can only rename the *current* session, so custom names converge
+    /// lazily: [`desired_rename`](Self::desired_rename) compares each session's
+    /// real name against its custom name and the runtime applies the rename
+    /// once that session is current. Entries are loaded from storage on open
+    /// and persisted via the worker, so custom names survive reopens and keep
+    /// suppressing duplicate auto-disambiguation.
     pub pending_renames: HashMap<String, String>,
 
     /// Active inline rename prompt, if any.
@@ -123,6 +129,16 @@ pub struct AppState {
     /// Transient one-line notice shown under the search bar (e.g. why a rename
     /// was rejected). Cleared on the next screen transition.
     pub hint: Option<String>,
+
+    /// Whether the first `ProjectsLoaded` worker response has arrived. Until both
+    /// this and [`sessions_loaded`](Self::sessions_loaded) are set, the list is
+    /// rendered as "loading" so the user never sees the pre-frecency, pre-path
+    /// snapshot order flash and re-sort on open.
+    pub projects_loaded: bool,
+
+    /// Whether the first `SessionsLoaded` worker response has arrived. See
+    /// [`projects_loaded`](Self::projects_loaded).
+    pub sessions_loaded: bool,
 }
 
 /// The session targeted by an in-progress inline rename (`gr`).
@@ -172,7 +188,34 @@ impl AppState {
             lazy_rename: false,
             rename_duplicates: false,
             hint: None,
+            projects_loaded: false,
+            sessions_loaded: false,
         }
+    }
+
+    /// Whether the initial data load (projects + sessions) is still pending, so
+    /// the UI should show a brief "loading" frame instead of the unsorted
+    /// snapshot.
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        !(self.projects_loaded && self.sessions_loaded)
+    }
+
+    /// Stable identity of a session/row: the backing directory when known
+    /// (survives a rename), else the session name. Used both as the
+    /// [`pending_renames`](Self::pending_renames) key and for preserving the
+    /// selection across re-filters.
+    const fn identity_key<'a>(name: &'a str, path: &'a str) -> &'a str {
+        if path.is_empty() {
+            name
+        } else {
+            path
+        }
+    }
+
+    /// [`identity_key`](Self::identity_key) of a result row.
+    fn row_key(project: &Project) -> &str {
+        Self::identity_key(&project.name, &project.path)
     }
 
     /// Moves selection cursor down by one position, wrapping to the top of the
@@ -260,13 +303,17 @@ impl AppState {
         Some(path_score + base_bonus * BASENAME_WEIGHT - depth * DEPTH_PENALTY)
     }
 
-    /// The display label for a session: the path-disambiguated minimal suffix
-    /// when we know the directory, else the raw session name (orphans).
+    /// Single source of truth for a session's **display label**: a custom name
+    /// (set via `gr`) if one exists for its path, else the path-disambiguated
+    /// minimal suffix, else the raw session name (orphans).
     ///
     /// `known_paths` is the set of directories backing the *currently active*
     /// sessions; the suffix climbs the tree only as far as needed to stay unique
     /// within that set.
-    fn session_display_name(name: &str, path: &str, known_paths: &[&str]) -> String {
+    fn display_label(&self, name: &str, path: &str, known_paths: &[&str]) -> String {
+        if let Some(label) = self.pending_renames.get(Self::identity_key(name, path)) {
+            return label.clone();
+        }
         if path.is_empty() {
             return name.to_string();
         }
@@ -276,6 +323,32 @@ impl AppState {
         } else {
             suffix
         }
+    }
+
+    /// Single source of truth for a session's **lazy rename target**: the
+    /// slash-free real name it should converge to, or `None` if no rename is
+    /// warranted or enabled.
+    ///
+    /// Shared by [`pending_current_rename`](Self::pending_current_rename) (which
+    /// applies it when the session is current) and the pending `~` indicator
+    /// (which previews it for any session). A custom name always wins and
+    /// suppresses duplicate auto-disambiguation; otherwise dedup applies only
+    /// when [`rename_duplicates`](Self::rename_duplicates) is on. The target is
+    /// returned only when it differs from `name`, is non-empty, and doesn't
+    /// collide with another live session.
+    fn desired_rename(&self, name: &str, path: &str, known_paths: &[&str]) -> Option<String> {
+        if !self.lazy_rename {
+            return None;
+        }
+        let desired = if let Some(label) = self.pending_renames.get(Self::identity_key(name, path))
+        {
+            to_real_session_name(label.trim())
+        } else if !path.is_empty() && self.rename_duplicates {
+            to_real_session_name(&minimal_unique_suffix(path, known_paths))
+        } else {
+            return None;
+        };
+        self.rename_is_applicable(&desired, name).then_some(desired)
     }
 
     /// The directories backing the currently active sessions, for suffix
@@ -323,15 +396,7 @@ impl AppState {
         for name in &self.active_sessions {
             let is_current = current == Some(name);
             let path = self.session_paths.get(name).cloned().unwrap_or_default();
-            // A custom name (set via `gr`) shows its desired label instead of the
-            // path-disambiguated one, so the list previews the chosen name.
-            let display = (!path.is_empty())
-                .then(|| self.pending_renames.get(&path))
-                .flatten()
-                .map_or_else(
-                    || Self::session_display_name(name, &path, &known_paths),
-                    Clone::clone,
-                );
+            let display = self.display_label(name, &path, &known_paths);
 
             // The current session is always pinned (it never gets filtered out),
             // so the user can always reach it for `gr`/`K`. Other rows are scored
@@ -348,10 +413,10 @@ impl AppState {
                 }
             };
 
+            // Orphans can carry a custom label too (name-keyed pending rename),
+            // so the display label is set unconditionally.
             let mut row = Project::new(path, name.clone());
-            if !row.path.is_empty() {
-                row.display_name = Some(display);
-            }
+            row.display_name = Some(display);
 
             if is_current {
                 current_rows.push(row);
@@ -450,16 +515,34 @@ impl AppState {
             Screen::Picker => (self.filter_directories(&tokens, matcher.as_ref()), 0),
         };
 
-        // First population (e.g. the session list arriving on open) defaults the
-        // cursor to the first non-current row; once the list is non-empty,
-        // background re-filters preserve the user's current selection.
-        let was_empty = self.filtered_projects.is_empty();
+        // Preserve the selection by *identity*, not index: when the current
+        // session gets pinned above the highlighted row (it can arrive a beat
+        // later than the rest on a fresh session), the cursor follows its row
+        // down instead of landing on the pinned current session. If the
+        // previously selected row is gone (or this is the first population), fall
+        // back to the default (first non-current row). Query-change callers run
+        // `reset_selection` afterwards for the usual telescope jump-to-top.
+        //
+        // Only restore when the old list actually had selectable rows, though:
+        // on a cold open Zellij's first session update can carry *only* the
+        // current session, force-clamping the cursor onto the pinned row -- that
+        // position was never chosen and must not be preserved once real rows
+        // arrive.
+        let prev_key = if self.filtered_projects.len() > self.selectable_start {
+            self.selected_project()
+                .map(|p| Self::row_key(p).to_string())
+        } else {
+            None
+        };
         self.filtered_projects = filtered;
         self.selectable_start = selectable_start;
-        if was_empty {
-            self.reset_selection();
-        } else {
-            self.clamp_selection();
+        match prev_key.and_then(|key| {
+            self.filtered_projects
+                .iter()
+                .position(|p| Self::row_key(p) == key.as_str())
+        }) {
+            Some(idx) => self.selected_index = idx,
+            None => self.reset_selection(),
         }
 
         tracing::debug!(
@@ -467,18 +550,6 @@ impl AppState {
             selectable_start = self.selectable_start,
             "search filter applied"
         );
-    }
-
-    /// Clamps `selected_index` into `[0, len)`. On an empty list parks the index
-    /// at `0` so `selected_project()` returns `None`. Every row (including the
-    /// pinned current session) is reachable.
-    fn clamp_selection(&mut self) {
-        let len = self.filtered_projects.len();
-        self.selected_index = if len == 0 {
-            0
-        } else {
-            self.selected_index.min(len - 1)
-        };
     }
 
     /// Resets the selection to the default row -- the first non-current row when
@@ -512,57 +583,20 @@ impl AppState {
     /// Returns the rename the runtime should apply to the **current** session on
     /// open (via Zellij's current-session-only `rename_session`), or `None`.
     ///
-    /// Gated by the [`lazy_rename`](Self::lazy_rename) master switch. Two
-    /// sources, in priority order:
-    /// 1. A custom name for the current session's path (set by `gr`). This is a
-    ///    persistent, user-chosen name; while one exists for the path it both
-    ///    drives the rename *and* suppresses duplicate auto-disambiguation (so
-    ///    dedup never reverts a name the user picked).
-    /// 2. Duplicate auto-disambiguation (only when
-    ///    [`rename_duplicates`](Self::rename_duplicates) is on, and only when no
-    ///    custom name exists for the path): the path-disambiguated minimal suffix.
-    ///
-    /// In both cases the target is normalized to the slash-free form (Zellij
-    /// rejects `/`) and skipped if empty, unchanged, or colliding with another
-    /// live session.
+    /// Thin wrapper over [`desired_rename`](Self::desired_rename) for the current
+    /// session -- the same computation that drives the `~` pending indicator, so
+    /// what the list previews is exactly what gets applied.
     #[must_use]
     pub fn pending_current_rename(&self) -> Option<LazyRename> {
-        if !self.lazy_rename {
-            return None;
-        }
         let current = self.current_session.as_ref()?;
         let path = self.session_paths.get(current).cloned().unwrap_or_default();
-        if path.is_empty() {
-            return None;
-        }
-
-        // 1. Custom name (keyed by path). Its presence suppresses dedup, applied
-        // or not -- a user-chosen name is never overridden.
-        if let Some(label) = self.pending_renames.get(&path) {
-            let new = to_real_session_name(label.trim());
-            return self
-                .rename_is_applicable(&new, current)
-                .then(|| LazyRename {
-                    old: current.clone(),
-                    new,
-                    path,
-                });
-        }
-
-        // 2. Duplicate auto-disambiguation.
-        if self.rename_duplicates {
-            let known_paths = self.active_session_paths();
-            let new = to_real_session_name(&minimal_unique_suffix(&path, &known_paths));
-            if self.rename_is_applicable(&new, current) {
-                return Some(LazyRename {
-                    old: current.clone(),
-                    new,
-                    path,
-                });
-            }
-        }
-
-        None
+        let known_paths = self.active_session_paths();
+        let new = self.desired_rename(current, &path, &known_paths)?;
+        Some(LazyRename {
+            old: current.clone(),
+            new,
+            path,
+        })
     }
 
     /// Whether renaming `current` to `new` is worth doing: non-empty, an actual
@@ -612,9 +646,21 @@ impl AppState {
     /// (path record, active set, current/last markers) and re-filters. Called
     /// after the runtime issues `rename_session`, so the next Zellij
     /// `SessionUpdate` (carrying the new name) doesn't prune the path record.
+    ///
+    /// The old-keyed records are deliberately *kept*: the host's 1s session
+    /// poll can deliver a stale update still carrying the old name after the
+    /// rename, and dropping the records would make those frames flash the raw
+    /// old name (no path, no custom label). Stale entries are inert (rows are
+    /// built from `active_sessions`) and die with the instance.
     pub fn apply_current_rename(&mut self, old: &str, new: &str) {
-        if let Some(path) = self.session_paths.remove(old) {
+        if let Some(path) = self.session_paths.get(old).cloned() {
             self.session_paths.insert(new.to_string(), path);
+        }
+        // An orphan's pending rename is keyed by its name; mirror it under the
+        // new name so the row keeps its custom label once the host update
+        // carrying the new name lands. (Path-keyed entries need no re-keying.)
+        if let Some(label) = self.pending_renames.get(old).cloned() {
+            self.pending_renames.insert(new.to_string(), label);
         }
         if self.active_sessions.remove(old) {
             self.active_sessions.insert(new.to_string());
@@ -631,6 +677,23 @@ impl AppState {
     /// Computes a renderable UI view model from current state and terminal dimensions.
     #[must_use]
     pub fn compute_viewmodel(&self, rows: usize, cols: usize) -> crate::ui::viewmodel::UIViewModel {
+        // Hold back the list until projects + sessions have loaded, so the first
+        // frame is already frecency/path-sorted rather than the raw snapshot
+        // order that would otherwise flash and re-sort.
+        if self.is_loading() {
+            return crate::ui::viewmodel::UIViewModel {
+                display_items: vec![],
+                selected_index: 0,
+                header: self.compute_header(),
+                footer: self.compute_footer(),
+                empty_state: Some(crate::ui::viewmodel::EmptyState {
+                    message: "Loading…".to_string(),
+                    subtitle: String::new(),
+                }),
+                search_bar: Some(self.compute_search_bar()),
+            };
+        }
+
         if self.filtered_projects.is_empty() {
             return crate::ui::viewmodel::UIViewModel {
                 display_items: vec![],
@@ -642,8 +705,8 @@ impl AppState {
             };
         }
 
-        // The pinned current session contributes a blank separator line; reserve
-        // a row for it so the gap doesn't push content off the bottom.
+        // The pinned current session contributes a separator rule; reserve a
+        // row for it so the rule doesn't push content off the bottom.
         let available_rows = Self::calculate_available_rows(rows)
             .saturating_sub(usize::from(self.selectable_start > 0));
 
@@ -729,18 +792,17 @@ impl AppState {
             (None, _) => (Vec::new(), Vec::new()),
         };
 
-        // A custom name whose rename hasn't landed yet (the real name still
-        // differs from the chosen label). The current session already shows its
-        // own marker, so don't double-mark it.
-        let is_pending_rename = !is_current_session
-            && !project.path.is_empty()
-            && self
-                .pending_renames
-                .get(&project.path)
-                .is_some_and(|label| to_real_session_name(label.trim()) != project.name);
+        // A lazy rename (custom *or* dedup) is queued for this session: its real
+        // name doesn't yet match the name it'll converge to. The current session
+        // already shows its own marker, so don't double-mark it.
+        let is_pending_rename = !is_current_session && {
+            let known = self.active_session_paths();
+            self.desired_rename(&project.name, &project.path, &known)
+                .is_some()
+        };
 
-        // The first non-current row gets a blank line above it, visually
-        // separating the pinned current session from the results below.
+        // The first non-current row gets a separator rule above it, visually
+        // setting the pinned current session apart from the results below.
         let gap_before = self.selectable_start > 0 && absolute_idx == self.selectable_start;
 
         crate::ui::viewmodel::DisplayItem {
@@ -993,7 +1055,12 @@ mod tests {
             state.session_paths.get("Projects:foo").map(String::as_str),
             Some("~/Projects/foo")
         );
-        assert!(!state.session_paths.contains_key("foo"));
+        // The old-keyed record is kept so a stale host update still carrying
+        // "foo" resolves its path (and label) instead of flashing the raw name.
+        assert_eq!(
+            state.session_paths.get("foo").map(String::as_str),
+            Some("~/Projects/foo")
+        );
         // Idempotent: once renamed there's nothing left to do.
         assert!(state.pending_current_rename().is_none());
     }
@@ -1113,6 +1180,120 @@ mod tests {
         // Results below are filtered to the matching one.
         assert!(state.filtered_projects.iter().any(|p| p.name == "alpha"));
         assert!(!state.filtered_projects.iter().any(|p| p.name == "beta"));
+    }
+
+    #[test]
+    fn cursor_follows_row_when_current_session_appears_late() {
+        // Fresh-session boot: the list arrives before the current session is
+        // flagged, then the current session shows up and gets pinned. The cursor
+        // must follow the row it was on, not jump onto the new pinned current.
+        let mut state = AppState::new(vec![], Theme::default());
+        state.screen = Screen::Sessions;
+
+        // First update: two sessions, none current.
+        state.active_sessions.insert("a".to_string());
+        state.active_sessions.insert("b".to_string());
+        state.apply_search_filter();
+        let first = state.selected_project().unwrap().name.clone();
+
+        // Current session appears and gets pinned at index 0.
+        state.active_sessions.insert("cur".to_string());
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+
+        assert_eq!(state.filtered_projects[0].name, "cur");
+        assert_eq!(state.selected_project().unwrap().name, first);
+        assert_ne!(state.selected_project().unwrap().name, "cur");
+    }
+
+    #[test]
+    fn cold_open_forced_selection_is_not_preserved() {
+        // Cold open: Zellij's first session update carries only the current
+        // session, so the cursor is force-clamped onto the pinned row. When the
+        // full list arrives, that never-chosen position must not be preserved --
+        // the cursor belongs on the first selectable row.
+        let mut state = sessions_state(&[("cur", "")]);
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+        assert_eq!(state.selected_index, 0); // clamped onto the only (pinned) row
+
+        state.active_sessions.insert("a".to_string());
+        state.active_sessions.insert("b".to_string());
+        state.apply_search_filter();
+
+        assert_eq!(state.selected_index, state.selectable_start);
+        assert_ne!(state.selected_project().unwrap().name, "cur");
+    }
+
+    #[test]
+    fn orphan_pending_rename_keyed_by_name() {
+        // A path-less session's only identity is its name; a queued rename is
+        // keyed by it, previews as the display label, and produces a lazy
+        // rename target when the session is current.
+        let mut state = sessions_state(&[("cur", ""), ("orphan", "")]);
+        state.current_session = Some("cur".to_string());
+        state.lazy_rename = true;
+        state
+            .pending_renames
+            .insert("orphan".to_string(), "fancy".to_string());
+        state.apply_search_filter();
+
+        let row = state
+            .filtered_projects
+            .iter()
+            .find(|p| p.name == "orphan")
+            .unwrap();
+        assert_eq!(row.label(), "fancy");
+        {
+            let known = state.active_session_paths();
+            assert_eq!(
+                state.desired_rename("orphan", "", &known),
+                Some("fancy".to_string())
+            );
+        }
+
+        // Once the orphan is current, the rename applies and re-keys the label
+        // under the new name (old key kept for stale-update continuity).
+        state.current_session = Some("orphan".to_string());
+        let r = state.pending_current_rename().expect("rename expected");
+        assert_eq!(
+            (r.old.as_str(), r.new.as_str(), r.path.as_str()),
+            ("orphan", "fancy", "")
+        );
+        state.apply_current_rename(&r.old, &r.new);
+        assert_eq!(
+            state.pending_renames.get("fancy").map(String::as_str),
+            Some("fancy")
+        );
+        // Converged: nothing further wants to rename.
+        assert!(state.pending_current_rename().is_none());
+    }
+
+    #[test]
+    fn dedup_pending_target_shared_with_indicator() {
+        // The dedup rename target is computed by the same `desired_rename` that
+        // drives the `~` indicator, so a non-current same-basename session
+        // previews exactly what it'll be renamed to on switch-in.
+        let mut state = sessions_state(&[("foo", "~/Projects/foo"), ("Code:foo", "~/Code/foo")]);
+        state.current_session = Some("Code:foo".to_string());
+        state.lazy_rename = true;
+        state.rename_duplicates = true;
+
+        {
+            let known = state.active_session_paths();
+            assert_eq!(
+                state.desired_rename("foo", "~/Projects/foo", &known),
+                Some("Projects:foo".to_string())
+            );
+        }
+        // With dedup off, no rename is warranted (label still disambiguates).
+        state.rename_duplicates = false;
+        {
+            let known = state.active_session_paths();
+            assert!(state
+                .desired_rename("foo", "~/Projects/foo", &known)
+                .is_none());
+        }
     }
 
     #[test]

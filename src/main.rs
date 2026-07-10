@@ -267,6 +267,10 @@ impl ZellijPlugin for State {
             }
             zellij_tile::prelude::Event::Timer(_) => {
                 set_timeout(Self::SESSION_REFRESH_INTERVAL_SECS);
+                // Safety net: if a worker response was somehow missed, don't sit
+                // on the "loading" frame past the first refresh tick.
+                self.app.projects_loaded = true;
+                self.app.sessions_loaded = true;
                 match get_session_list() {
                     Ok(snapshot) => Self::map_session_update_event(&snapshot.live_sessions),
                     Err(e) => {
@@ -387,11 +391,22 @@ impl State {
         // Re-key in-memory references before Zellij's next SessionUpdate (which
         // carries the new name) so the path record isn't pruned as "dead".
         self.app.apply_current_rename(&r.old, &r.new);
-        // Drop the now-stale old name->path record and persist the new one. Any
-        // custom-name override is intentionally *kept* so it keeps suppressing
-        // duplicate auto-disambiguation (it's idempotent once the name matches).
-        self.post_worker_message(&WorkerMessage::remove_sessions(vec![r.old.clone()]));
-        self.post_worker_message(&WorkerMessage::record_session(r.new, r.path));
+        if r.path.is_empty() {
+            // Orphan: its custom name is keyed by session name, so re-key the
+            // persisted entry from the old name to the new one (the in-memory
+            // old-keyed copy stays for stale-update display continuity).
+            self.post_worker_message(&WorkerMessage::clear_pending_rename(r.old.clone()));
+            if let Some(label) = self.app.pending_renames.get(&r.new).cloned() {
+                self.post_worker_message(&WorkerMessage::set_pending_rename(r.new.clone(), label));
+            }
+        } else {
+            // Drop the now-stale old name->path record and persist the new one.
+            // The path-keyed custom name is intentionally *kept* so it keeps
+            // suppressing duplicate auto-disambiguation (it's idempotent once
+            // the name matches).
+            self.post_worker_message(&WorkerMessage::remove_sessions(vec![r.old.clone()]));
+            self.post_worker_message(&WorkerMessage::record_session(r.new, r.path));
+        }
         true
     }
 

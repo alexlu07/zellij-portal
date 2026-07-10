@@ -40,9 +40,10 @@ struct StorageData {
     #[serde(default)]
     last_session: Option<String>,
 
-    /// Queued deferred session renames, keyed by project path -> desired display
-    /// label. Applied when the backing session next becomes current (Zellij only
-    /// renames the current session). Keyed by path because names change.
+    /// Custom session names, keyed by session identity (the backing directory
+    /// path, or the current session name for path-less orphans) -> desired
+    /// display label. Applied lazily when the backing session next becomes
+    /// current (Zellij only renames the current session).
     #[serde(default)]
     pending_renames: HashMap<String, String>,
 }
@@ -392,33 +393,25 @@ impl Storage for JsonStorage {
         Ok(self.data.last_session.clone())
     }
 
-    fn set_pending_rename(&mut self, project_path: &str, name: &str) -> Result<()> {
+    fn set_pending_rename(&mut self, key: &str, name: &str) -> Result<()> {
         let _span =
-            tracing::debug_span!("json_set_pending_rename", path = %project_path, name = %name)
-                .entered();
+            tracing::debug_span!("json_set_pending_rename", key = %key, name = %name).entered();
 
-        if self
-            .data
-            .pending_renames
-            .get(project_path)
-            .map(String::as_str)
-            == Some(name)
-        {
+        if self.data.pending_renames.get(key).map(String::as_str) == Some(name) {
             return Ok(());
         }
         self.data
             .pending_renames
-            .insert(project_path.to_string(), name.to_string());
+            .insert(key.to_string(), name.to_string());
         self.dirty = true;
         self.save_to_file()?;
         Ok(())
     }
 
-    fn clear_pending_rename(&mut self, project_path: &str) -> Result<()> {
-        let _span =
-            tracing::debug_span!("json_clear_pending_rename", path = %project_path).entered();
+    fn clear_pending_rename(&mut self, key: &str) -> Result<()> {
+        let _span = tracing::debug_span!("json_clear_pending_rename", key = %key).entered();
 
-        if self.data.pending_renames.remove(project_path).is_some() {
+        if self.data.pending_renames.remove(key).is_some() {
             self.dirty = true;
             self.save_to_file()?;
         }
