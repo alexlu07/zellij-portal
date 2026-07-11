@@ -173,6 +173,12 @@ keybinds {{
     /// relied on. Instead, ask the shell inside the session: type an `echo` of
     /// `$ZELLIJ_SESSION_NAME` (tagged with a nonce so stale output from an
     /// earlier probe never matches) and wait for its expansion.
+    ///
+    /// Only valid for sessions still carrying their creation name: the env
+    /// var is baked in at shell spawn and goes stale after a rename (as does
+    /// `zellij list-sessions`' own "(current)" detection). To verify
+    /// attachment to a *renamed* session, open the plugin and assert on its
+    /// pinned current row instead.
     fn wait_attached(&self, window: &str, zellij_session: &str) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static PROBE: AtomicUsize = AtomicUsize::new(0);
@@ -604,6 +610,95 @@ fn cold_open_cursor_starts_below_current() {
     assert!(
         other_line.contains("[48;2;"),
         "no selection highlight on the first result row"
+    );
+}
+
+/// Reported regression: create both twins, `gr`-rename the AMRL one, then
+/// re-select the robocup directory from the picker. Re-selecting a directory
+/// that already has a live session must SWITCH to it -- never spawn a second
+/// session for the same directory.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn recreate_after_rename_switches_instead_of_duplicating() {
+    let w = World::new("recreate");
+    w.spawn("w1", "alpha");
+
+    // Both twins, exactly as reported.
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "robocup austin", "austinvilla-system");
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "AMRL austin", "AMRL:austinvilla-system");
+
+    // Rename the current (AMRL) session to AMRL/austinvilla-system1.
+    w.open_plugin("w1");
+    w.key("w1", "Escape");
+    w.key("w1", "k"); // up from the default row onto the pinned current row
+    w.text("w1", "gr");
+    w.retype_rename("w1", "AMRL/austinvilla-system1");
+    w.key("w1", "Enter");
+    w.wait_sessions("w1", "AMRL twin renamed", |names| {
+        names.iter().any(|n| n == "AMRL:austinvilla-system1")
+            && !names.iter().any(|n| n == "AMRL:austinvilla-system")
+    });
+
+    // "Create" the robocup directory again while its session still carries
+    // the bare basename: must switch into it, not make a second one.
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "robocup austin", "austinvilla-system");
+
+    // Being inside it applies the queued dedup rename on the next plugin
+    // open, moving the session OFF its basename -- the state that used to
+    // fool the name-derived create/switch decision.
+    w.open_plugin("w1");
+    w.wait_sessions("w1", "robocup twin converged to qualified name", |names| {
+        names.iter().any(|n| n == "robocup-mj:austinvilla-system")
+            && !names.iter().any(|n| n == "austinvilla-system")
+    });
+
+    // Head back to the AMRL session, filtering to it first so the selection
+    // is deterministic regardless of row ordering churn. Attachment is
+    // verified via the plugin's pinned row: the shell env (and thus the
+    // wait_attached probe) is stale for renamed sessions.
+    w.text("w1", "system1");
+    w.wait_until("w1", "AMRL row filtered in", |c| {
+        row_names(c).iter().any(|r| r == "AMRL/austinvilla-system1")
+    });
+    w.key("w1", "Enter");
+    sleep(Duration::from_millis(800));
+    w.open_plugin("w1");
+    w.wait_until("w1", "attached to the renamed AMRL session", |c| {
+        c.contains("* AMRL/austinvilla-system1")
+    });
+
+    // Re-select the robocup directory once more: the only session backing it
+    // is now the *renamed* one, and selection must switch to it by its
+    // current name instead of spawning a bare-named duplicate. (Attachment
+    // again via the plugin's pinned row -- the target is a renamed session.)
+    w.key("w1", "Escape");
+    w.key("w1", "n");
+    w.wait_until("w1", "picker screen", |c| c.contains("New Session"));
+    w.text("w1", "robocup austin");
+    w.wait_until("w1", "picker row for the robocup dir", |c| {
+        c.contains("~/Projects/robocup-mj/austinvilla-system")
+    });
+    w.key("w1", "Enter");
+    sleep(Duration::from_millis(800));
+    w.open_plugin("w1");
+    w.wait_until("w1", "attached to the renamed robocup session", |c| {
+        c.contains("* robocup-mj/austinvilla-system")
+    });
+    sleep(SETTLE);
+
+    let mut names = w.sessions();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "AMRL:austinvilla-system1".to_string(),
+            "alpha".to_string(),
+            "robocup-mj:austinvilla-system".to_string(),
+        ],
+        "re-selecting the robocup directory duplicated its session"
     );
 }
 

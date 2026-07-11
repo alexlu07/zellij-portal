@@ -417,7 +417,13 @@ fn do_select(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
     let action = match state.screen {
         Screen::Sessions => select_session(&project),
         Screen::Picker => {
-            select_directory(&project, &state.active_sessions, &mut state.session_paths)
+            let AppState {
+                active_sessions,
+                session_paths,
+                renamed_away,
+                ..
+            } = state;
+            select_directory(&project, active_sessions, session_paths, renamed_away)
         }
     };
 
@@ -479,7 +485,12 @@ fn select_session(project: &crate::domain::Project) -> Action {
 /// Creates a session for the selected directory, or switches to it if a session
 /// for this exact path is already live.
 ///
-/// The session is named by the directory basename, qualified with parent
+/// The existing-session check is by **path**, not by name: renames (dedup
+/// auto-disambiguation or a custom `gr` name) move a directory's session off
+/// its basename, and a name-derived check would then create a *second*
+/// session for the same directory instead of switching to the renamed one.
+///
+/// A new session is named by the directory basename, qualified with parent
 /// components only when the basename would collide with a *different* live
 /// session (e.g. ~/Projects/foo and ~/Code/foo). Two directories sharing a
 /// basename thus get distinct session names instead of clobbering. Records the
@@ -488,8 +499,26 @@ fn select_directory(
     project: &crate::domain::Project,
     active_sessions: &HashSet<String>,
     session_paths: &mut HashMap<String, String>,
+    renamed_away: &HashSet<String>,
 ) -> Action {
     let project_path = project.path.clone();
+
+    // A live session already backing this directory, under whatever name it
+    // currently carries: switch to it. Names just renamed away are excluded --
+    // during the phantom window both the old and new names appear active and
+    // both carry this path, and switching to the dead old name would make
+    // Zellij spawn a fresh session under it.
+    if let Some(existing) = active_sessions
+        .iter()
+        .filter(|name| !renamed_away.contains(*name))
+        .find(|name| session_paths.get(*name).is_some_and(|p| p == &project_path))
+    {
+        tracing::debug!(session_name = %existing, project_path = %project_path, "switching to live session backing this directory");
+        return Action::SwitchSession {
+            name: existing.clone(),
+            path: PathBuf::from(project_path),
+        };
+    }
 
     let session_name = unique_session_name(&project_path, active_sessions, session_paths);
 
@@ -879,6 +908,58 @@ mod tests {
             "expected a SetLastSession action for the leaving session"
         );
         assert!(matches!(actions.last(), Some(Action::CreateSession { .. })));
+    }
+
+    #[test]
+    fn selecting_directory_with_renamed_live_session_switches() {
+        // Regression: the session backing this directory was renamed off its
+        // basename (dedup or `gr`). Re-selecting the directory must switch to
+        // it -- a name-derived check would create a bare-named duplicate.
+        let path = "~/Projects/robocup-mj/austinvilla-system";
+        let mut state = picker_state_with_project(path);
+        state
+            .active_sessions
+            .insert("robocup-mj:austinvilla-system".to_string());
+        state.session_paths.insert(
+            "robocup-mj:austinvilla-system".to_string(),
+            path.to_string(),
+        );
+        state.apply_search_filter();
+
+        let (_, actions) = do_select(&mut state).unwrap();
+        assert!(
+            matches!(
+                actions.last(),
+                Some(Action::SwitchSession { name, .. }) if name == "robocup-mj:austinvilla-system"
+            ),
+            "expected switch to the renamed session, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn selecting_directory_ignores_renamed_away_phantom() {
+        // Phantom window right after a rename: old and new names both look
+        // active and both carry this path. The switch must target the live new
+        // name -- targeting the dead old one would spawn a fresh session.
+        let path = "~/Projects/robocup-mj/austinvilla-system";
+        let mut state = picker_state_with_project(path);
+        for name in ["austinvilla-system", "robocup-mj:austinvilla-system"] {
+            state.active_sessions.insert(name.to_string());
+            state
+                .session_paths
+                .insert(name.to_string(), path.to_string());
+        }
+        state.renamed_away.insert("austinvilla-system".to_string());
+        state.apply_search_filter();
+
+        let (_, actions) = do_select(&mut state).unwrap();
+        assert!(
+            matches!(
+                actions.last(),
+                Some(Action::SwitchSession { name, .. }) if name == "robocup-mj:austinvilla-system"
+            ),
+            "expected switch to the live (new) name, got {actions:?}"
+        );
     }
 
     #[test]
