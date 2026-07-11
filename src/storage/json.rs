@@ -46,7 +46,20 @@ struct StorageData {
     /// current (Zellij only renames the current session).
     #[serde(default)]
     pending_renames: HashMap<String, String>,
+
+    /// Old session names recently renamed away -> unix timestamp of the
+    /// rename. Zellij's peer-session cache keeps reporting a renamed session
+    /// under its old name as a live peer for a few seconds; fresh tombstones
+    /// let the UI suppress that phantom row. Entries expire after
+    /// [`TOMBSTONE_TTL_SECS`].
+    #[serde(default)]
+    rename_tombstones: HashMap<String, i64>,
 }
+
+/// How long a rename tombstone stays fresh. Comfortably longer than the few
+/// seconds Zellij's peer cache lags a rename, and short enough that a user
+/// genuinely recreating a session under the old name isn't haunted by it.
+const TOMBSTONE_TTL_SECS: i64 = 30;
 
 impl Default for StorageData {
     fn default() -> Self {
@@ -56,6 +69,7 @@ impl Default for StorageData {
             sessions: Vec::new(),
             last_session: None,
             pending_renames: HashMap::new(),
+            rename_tombstones: HashMap::new(),
         }
     }
 }
@@ -424,6 +438,34 @@ impl Storage for JsonStorage {
             .pending_renames
             .iter()
             .map(|(p, n)| (p.clone(), n.clone()))
+            .collect())
+    }
+
+    fn record_rename_tombstone(&mut self, old_name: &str) -> Result<()> {
+        let _span =
+            tracing::debug_span!("json_record_rename_tombstone", old_name = %old_name).entered();
+
+        let now = chrono::Utc::now().timestamp();
+        // Expired tombstones are pruned opportunistically on every write.
+        self.data
+            .rename_tombstones
+            .retain(|_, ts| now - *ts <= TOMBSTONE_TTL_SECS);
+        self.data
+            .rename_tombstones
+            .insert(old_name.to_string(), now);
+        self.dirty = true;
+        self.save_to_file()?;
+        Ok(())
+    }
+
+    fn get_fresh_rename_tombstones(&self) -> Result<Vec<String>> {
+        let now = chrono::Utc::now().timestamp();
+        Ok(self
+            .data
+            .rename_tombstones
+            .iter()
+            .filter(|(_, ts)| now - **ts <= TOMBSTONE_TTL_SECS)
+            .map(|(name, _)| name.clone())
             .collect())
     }
 }

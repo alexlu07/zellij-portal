@@ -1,0 +1,630 @@
+//! End-to-end tests that drive the **real Zellij binary** with the **real
+//! compiled plugin**, inside tmux panes.
+//!
+//! No part of Zellij is mocked: each test spawns real Zellij sessions (each
+//! session is its own server process, exactly as in production), loads the
+//! release wasm through a `LaunchOrFocusPlugin` keybind, injects keystrokes via
+//! tmux, and asserts on both `zellij list-sessions` (host truth) and the
+//! rendered plugin UI (captured from the tmux pane).
+//!
+//! # Isolation
+//!
+//! Every test builds its own [`World`]:
+//! - a throwaway `HOME` (so shell rc files, the Zellij cache -- and therefore
+//!   the plugin's `/cache` storage and permission grants -- are all private),
+//! - a short `ZELLIJ_SOCKET_DIR` under `/tmp` (session servers and
+//!   `list-sessions` are scoped to it; the 104-char unix socket path limit
+//!   forbids long paths here),
+//! - a dedicated tmux server (`tmux -L <socket>`), so the developer's real
+//!   tmux and Zellij are untouched.
+//!
+//! # Requirements
+//!
+//! `tmux` and `zellij` on `PATH`, and the plugin wasm built for release
+//! (`make build`). Run via `make e2e`; the tests are `#[ignore]`d so plain
+//! `cargo test` stays fast. They must run single-threaded (`--test-threads=1`)
+//! -- each world is isolated, but serial runs keep timing deterministic.
+//!
+//! # Timing model
+//!
+//! Everything is asynchronous (Zellij's session poll is 1s, renames apply
+//! lazily at plugin open), so assertions poll with [`World::wait_until`] /
+//! [`World::wait_sessions`] and then re-assert after a settle delay wherever
+//! the historical bugs were *reversions* (state that was briefly correct and
+//! then flipped back).
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+/// Polling timeout for a single expectation.
+const WAIT: Duration = Duration::from_secs(20);
+/// Settle delay used to catch reversion bugs: long enough to span several
+/// Zellij session-poll ticks (1s each).
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// One isolated Zellij+tmux universe for a single test.
+struct World {
+    home: PathBuf,
+    zellij_sock: PathBuf,
+    config_dir: PathBuf,
+    tmux_socket: String,
+}
+
+impl World {
+    fn new(name: &str) -> Self {
+        let wasm = wasm_path();
+        assert!(
+            wasm.exists(),
+            "plugin wasm not built: {} (run `make build` or `make e2e`)",
+            wasm.display()
+        );
+
+        // Canonicalized: macOS's temp dir lives behind the `/var` -> `/private/var`
+        // symlink, and `fd` prints resolved paths -- a non-canonical HOME would
+        // never prefix-match the scan output, breaking `~/` path display.
+        let home = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("zess-e2e-{name}-{}", std::process::id()));
+        // Unix socket paths are limited to ~104 bytes on macOS; keep it short.
+        let zellij_sock = PathBuf::from(format!("/tmp/ze-{}-{name}", std::process::id()));
+        let config_dir = home.join(".config/zellij");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&zellij_sock);
+
+        // Project tree: two same-basename directories (the dedup scenario)
+        // plus a unique one.
+        for dir in [
+            "Projects/robocup-mj/austinvilla-system",
+            "Projects/AMRL/austinvilla-system",
+            "Projects/solo",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&zellij_sock).unwrap();
+
+        // Mirrors the real setup: plugin bound to Alt-s as a floating pane,
+        // with the lazy-rename features on. Zellij's default keybinds are
+        // deliberately kept (tests must experience the same key shadowing a
+        // real user does -- e.g. Ctrl-n is Zellij's resize mode).
+        let config = format!(
+            r#"default_shell "/bin/zsh"
+pane_frames false
+simplified_ui true
+show_startup_tips false
+show_release_notes false
+keybinds {{
+    shared {{
+        bind "Alt s" {{
+            LaunchOrFocusPlugin "file:{wasm}" {{
+                floating true
+                move_to_focused_tab true
+                scan_paths "~/Projects"
+                scan_depth "3"
+                lazy_rename "true"
+                rename_duplicates "true"
+            }}
+        }}
+    }}
+}}
+"#,
+            wasm = wasm.display()
+        );
+        std::fs::write(config_dir.join("config.kdl"), config).unwrap();
+
+        Self {
+            home,
+            zellij_sock,
+            config_dir,
+            tmux_socket: format!("zess-e2e-{name}"),
+        }
+    }
+
+    /// Runs a tmux command against this world's private tmux server.
+    fn tmux(&self, args: &[&str]) -> String {
+        let out = Command::new("tmux")
+            .arg("-L")
+            .arg(&self.tmux_socket)
+            .args(args)
+            .output()
+            .expect("failed to run tmux");
+        assert!(
+            out.status.success(),
+            "tmux {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Starts a new Zellij session in its own tmux session (= its own client
+    /// pane) and waits until it is up.
+    fn spawn(&self, window: &str, zellij_session: &str) {
+        let home = self.home.to_str().unwrap();
+        self.tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            window,
+            "-x",
+            "220",
+            "-y",
+            "50",
+            "-c",
+            home,
+            "env",
+            &format!("HOME={home}"),
+            &format!("ZELLIJ_SOCKET_DIR={}", self.zellij_sock.display()),
+            &format!("ZELLIJ_CONFIG_DIR={}", self.config_dir.display()),
+            "zellij",
+            "-s",
+            zellij_session,
+        ]);
+        self.wait_attached(window, zellij_session);
+    }
+
+    /// Waits until the client in `window` is attached to `zellij_session`.
+    ///
+    /// Layout-independent: sessions created by the plugin use its builtin
+    /// layout, which has no tab bar, so the "Zellij (<name>)" banner can't be
+    /// relied on. Instead, ask the shell inside the session: type an `echo` of
+    /// `$ZELLIJ_SESSION_NAME` (tagged with a nonce so stale output from an
+    /// earlier probe never matches) and wait for its expansion.
+    fn wait_attached(&self, window: &str, zellij_session: &str) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PROBE: AtomicUsize = AtomicUsize::new(0);
+        let nonce = PROBE.fetch_add(1, Ordering::Relaxed);
+
+        // Give the switch a beat so the probe lands in the new session's
+        // shell, not the one being left.
+        sleep(Duration::from_millis(800));
+        self.text(window, &format!("echo ZSN{nonce}=$ZELLIJ_SESSION_NAME"));
+        self.key(window, "Enter");
+        let want = format!("ZSN{nonce}={zellij_session}");
+        self.wait_until(window, &format!("attached to {zellij_session}"), |cap| {
+            cap.contains(&want)
+        });
+    }
+
+    /// Sends a named tmux key ("Escape", "Enter", "M-s", single chars, ...).
+    fn key(&self, window: &str, key: &str) {
+        self.tmux(&["send-keys", "-t", window, key]);
+        sleep(Duration::from_millis(250));
+    }
+
+    /// Types text literally into the focused pane.
+    fn text(&self, window: &str, text: &str) {
+        self.tmux(&["send-keys", "-t", window, "-l", "--", text]);
+        sleep(Duration::from_millis(350));
+    }
+
+    /// Captures the visible pane content (plain text).
+    fn capture(&self, window: &str) -> String {
+        self.tmux(&["capture-pane", "-t", window, "-p"])
+    }
+
+    /// Captures the visible pane content with ANSI escape sequences preserved
+    /// (needed to detect the selection-highlight background).
+    fn capture_ansi(&self, window: &str) -> String {
+        self.tmux(&["capture-pane", "-t", window, "-p", "-e"])
+    }
+
+    /// Polls the pane until `pred` accepts the capture; panics with the last
+    /// capture on timeout.
+    fn wait_until(&self, window: &str, what: &str, pred: impl Fn(&str) -> bool) -> String {
+        let start = Instant::now();
+        let mut cap = String::new();
+        while start.elapsed() < WAIT {
+            cap = self.capture(window);
+            if pred(&cap) {
+                return cap;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        panic!("timed out waiting for: {what}\n--- last capture ---\n{cap}");
+    }
+
+    /// Live Zellij session names in this world, per `zellij list-sessions`.
+    fn sessions(&self) -> Vec<String> {
+        let out = Command::new("zellij")
+            .env("HOME", &self.home)
+            .env("ZELLIJ_SOCKET_DIR", &self.zellij_sock)
+            .env("ZELLIJ_CONFIG_DIR", &self.config_dir)
+            .arg("list-sessions")
+            .output()
+            .expect("failed to run zellij list-sessions");
+        // Exits non-zero when no sessions exist; that's an empty world.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout
+            .lines()
+            .filter_map(|line| {
+                let clean = strip_ansi(line);
+                clean.split_whitespace().next().map(str::to_string)
+            })
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// Polls `zellij list-sessions` until `pred` accepts the (sorted) names.
+    /// `window` is only used to include a pane capture in the timeout panic.
+    fn wait_sessions(
+        &self,
+        window: &str,
+        what: &str,
+        pred: impl Fn(&[String]) -> bool,
+    ) -> Vec<String> {
+        let start = Instant::now();
+        let mut names = Vec::new();
+        while start.elapsed() < WAIT {
+            names = self.sessions();
+            names.sort();
+            if pred(&names) {
+                return names;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        panic!(
+            "timed out waiting for sessions: {what}\n--- last list ---\n{names:?}\n--- pane ---\n{}",
+            self.capture(window)
+        );
+    }
+
+    /// Opens the plugin with Alt-s, granting permissions if this is the
+    /// world's first open, and waits for the search bar.
+    fn open_plugin(&self, window: &str) {
+        self.key(window, "M-s");
+        let cap = self.wait_until(window, "plugin pane (or permission prompt)", |c| {
+            c.contains("Search: ") || c.contains("Allow? (y/n)")
+        });
+        if cap.contains("Allow? (y/n)") {
+            self.key(window, "y");
+            self.wait_until(window, "plugin pane after permission grant", |c| {
+                c.contains("Search: ")
+            });
+        }
+    }
+
+    /// Creates a session from the picker: `n` from normal mode, type `query`
+    /// (which must narrow the picker to exactly the wanted directory as the
+    /// top row), Enter, then wait until the client lands in `expect_session`.
+    fn create_from_picker(&self, window: &str, query: &str, expect_session: &str) {
+        self.key(window, "Escape");
+        self.key(window, "n");
+        self.wait_until(window, "picker screen", |c| c.contains("New Session"));
+        self.text(window, query);
+        let path_fragment = format!("~/Projects/{}", query_to_path(query));
+        self.wait_until(window, &format!("picker row {path_fragment}"), |c| {
+            c.contains(&path_fragment)
+        });
+        self.key(window, "Enter");
+        self.wait_attached(window, expect_session);
+    }
+
+    /// Replaces the rename prompt's pre-filled text: Esc to normal, `cc` to
+    /// change the whole line, then the new name.
+    fn retype_rename(&self, window: &str, new_name: &str) {
+        self.wait_until(window, "rename prompt", |c| c.contains("Rename: "));
+        self.key(window, "Escape");
+        self.text(window, "cc");
+        self.text(window, new_name);
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // Kill the Zellij servers first (they outlive their tmux clients),
+        // then the tmux server, then the scratch dirs. All best-effort: a
+        // panicking test must still tear the world down.
+        let _ = Command::new("zellij")
+            .env("HOME", &self.home)
+            .env("ZELLIJ_SOCKET_DIR", &self.zellij_sock)
+            .env("ZELLIJ_CONFIG_DIR", &self.config_dir)
+            .args(["kill-all-sessions", "--yes"])
+            .output();
+        let _ = Command::new("tmux")
+            .args(["-L", &self.tmux_socket, "kill-server"])
+            .output();
+        sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&self.home);
+        let _ = std::fs::remove_dir_all(&self.zellij_sock);
+    }
+}
+
+fn wasm_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/wasm32-wasip1/release/zessionizer.wasm")
+}
+
+/// Maps the picker queries used in these tests to the directory they select.
+fn query_to_path(query: &str) -> &'static str {
+    match query {
+        "robocup austin" => "robocup-mj/austinvilla-system",
+        "AMRL austin" => "AMRL/austinvilla-system",
+        "solo" => "solo",
+        other => panic!("unknown picker query in test: {other}"),
+    }
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // Skip a CSI sequence: ESC [ ... final-byte (@..~).
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for f in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&f) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Extracts the NAME column of the plugin's session/picker table from a plain
+/// capture: every row between the `NAME` header and the footer, with the
+/// `* `/`~ ` markers stripped.
+fn row_names(capture: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_table = false;
+    for raw in capture.lines() {
+        let inner = raw.trim().trim_matches('│').trim();
+        if !in_table {
+            if inner.starts_with("NAME") {
+                in_table = true;
+            }
+            continue;
+        }
+        if inner.contains("INSERT")
+            || inner.contains("NORMAL")
+            || inner.contains("VISUAL")
+            || inner.contains("RENAME")
+            || inner.starts_with('└')
+        {
+            break;
+        }
+        if inner.is_empty() || inner.chars().all(|c| c == '─') {
+            continue;
+        }
+        let stripped = inner
+            .strip_prefix("* ")
+            .or_else(|| inner.strip_prefix("~ "))
+            .unwrap_or(inner);
+        if let Some(name) = stripped.split_whitespace().next() {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// The user's dedup scenario, end to end: two directories sharing a basename
+/// become two sessions with disambiguated names, labels preview correctly,
+/// and -- the historical bug -- switching into the bare-named twin renames it
+/// *forward* to its qualified name and never reverts anything.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn dedup_twins_rename_forward_and_never_revert() {
+    let w = World::new("dedup");
+    w.spawn("w1", "alpha");
+
+    // Create the first twin; we land inside it (a project-cwd session, which
+    // is exactly the storage-fragmentation trap).
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "robocup austin", "austinvilla-system");
+
+    // Create the second twin from inside the first: its name must be
+    // collision-qualified at creation.
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "AMRL austin", "AMRL:austinvilla-system");
+
+    // The list inside the AMRL session: current pinned with its display
+    // label, the bare-named twin previewing its queued dedup rename.
+    w.open_plugin("w1");
+    w.wait_until("w1", "disambiguated labels with pending marker", |c| {
+        c.contains("* AMRL/austinvilla-system") && c.contains("~ robocup-mj/austinvilla-system")
+    });
+
+    // Switch to the bare-named twin (it is the default cursor row: the
+    // session we most recently switched away from).
+    w.key("w1", "Escape");
+    w.key("w1", "Enter");
+    w.wait_attached("w1", "austinvilla-system");
+
+    // Opening the plugin inside it applies the queued dedup rename.
+    w.open_plugin("w1");
+    w.wait_sessions(
+        "w1",
+        "bare twin renamed forward to qualified name",
+        |names| {
+            names.iter().any(|n| n == "robocup-mj:austinvilla-system")
+                && names.iter().any(|n| n == "AMRL:austinvilla-system")
+                && !names.iter().any(|n| n == "austinvilla-system")
+        },
+    );
+
+    // THE regression: give it several session-poll ticks -- nothing may
+    // revert to the bare basename, and the twin must keep its name.
+    sleep(SETTLE);
+    let mut names = w.sessions();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "AMRL:austinvilla-system".to_string(),
+            "alpha".to_string(),
+            "robocup-mj:austinvilla-system".to_string(),
+        ],
+        "session names reverted or duplicated after the dedup rename"
+    );
+
+    // And the UI agrees: current row carries the qualified label and its path.
+    let cap = w.wait_until("w1", "current row shows qualified label", |c| {
+        c.contains("* robocup-mj/austinvilla-system")
+            && c.contains("~/Projects/robocup-mj/austinvilla-system")
+    });
+    let rows = row_names(&cap);
+    assert!(
+        !rows.iter().any(|r| r == "austinvilla-system"),
+        "bare-basename row still listed: {rows:?}"
+    );
+}
+
+/// Renaming the current session via `gr` must leave exactly one session, under
+/// the new name -- the old name must not linger as a separate session, in
+/// `zellij ls` or in the plugin list.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn rename_current_session_leaves_no_duplicate() {
+    let w = World::new("grcur");
+    w.spawn("w1", "alpha");
+
+    w.open_plugin("w1");
+    w.key("w1", "Escape");
+    // Cursor starts on the first selectable row, but alpha is the only
+    // session, so it is reachable and selected (pinned current).
+    w.text("w1", "gr");
+    w.retype_rename("w1", "renamed-alpha");
+    w.key("w1", "Enter");
+
+    // The plugin closes and the rename lands host-side.
+    w.wait_sessions("w1", "current session renamed", |names| {
+        names == ["renamed-alpha"]
+    });
+
+    // Reopen: exactly one row, marked current, new name; and stably so.
+    w.open_plugin("w1");
+    let cap = w.wait_until("w1", "renamed session pinned as current", |c| {
+        c.contains("* renamed-alpha")
+    });
+    assert_eq!(
+        row_names(&cap),
+        vec!["renamed-alpha"],
+        "unexpected rows\n--- capture ---\n{cap}"
+    );
+
+    sleep(SETTLE);
+    assert_eq!(
+        w.sessions(),
+        vec!["renamed-alpha"],
+        "old session name reappeared after rename"
+    );
+    let cap = w.capture("w1");
+    assert_eq!(
+        row_names(&cap),
+        vec!["renamed-alpha"],
+        "plugin lists the old name as a separate session"
+    );
+}
+
+/// `gr` on a non-current (here: path-less orphan) session queues the rename,
+/// previews it with the `~` marker, and applies it when that session next
+/// becomes current -- without reverting afterwards.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn lazy_rename_applies_on_switch_in() {
+    let w = World::new("lazy");
+    w.spawn("w1", "alpha");
+    w.spawn("w2", "beta");
+
+    w.open_plugin("w1");
+    // Default cursor row is the first non-current session: beta.
+    w.wait_until("w1", "beta listed", |c| {
+        row_names(c).iter().any(|r| r == "beta")
+    });
+    w.key("w1", "Escape");
+    w.text("w1", "gr");
+    w.retype_rename("w1", "beta-two");
+    w.key("w1", "Enter");
+
+    // Queued: plugin stays open, row previews the pending name.
+    w.wait_until("w1", "pending rename preview", |c| c.contains("~ beta-two"));
+
+    // Switch into it (still the default cursor row) and open the plugin
+    // there: the queued rename applies.
+    w.key("w1", "Enter");
+    w.wait_attached("w1", "beta");
+    w.open_plugin("w1");
+    w.wait_sessions("w1", "queued rename applied on switch-in", |names| {
+        names.iter().any(|n| n == "beta-two") && !names.iter().any(|n| n == "beta")
+    });
+
+    sleep(SETTLE);
+    let names = w.sessions();
+    assert!(
+        names.iter().any(|n| n == "beta-two") && !names.iter().any(|n| n == "beta"),
+        "lazy rename reverted: {names:?}"
+    );
+    w.wait_until("w1", "renamed session pinned as current", |c| {
+        c.contains("* beta-two")
+    });
+}
+
+/// On the first plugin open inside a session, the cursor must start on the
+/// first *other* session -- not on the pinned current row.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn cold_open_cursor_starts_below_current() {
+    let w = World::new("cursor");
+    w.spawn("w1", "alpha");
+
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "solo", "solo");
+
+    // First-ever plugin open inside the fresh session.
+    w.open_plugin("w1");
+    w.wait_until("w1", "both sessions listed", |c| {
+        c.contains("* solo") && row_names(c).iter().any(|r| r == "alpha")
+    });
+
+    // The selection highlight (background escape) must sit on the alpha row,
+    // not on the pinned current row.
+    let ansi = w.capture_ansi("w1");
+    let current_line = ansi
+        .lines()
+        .find(|l| strip_ansi(l).contains("* solo"))
+        .expect("current row missing");
+    let other_line = ansi
+        .lines()
+        .find(|l| {
+            let plain = strip_ansi(l);
+            plain.contains("alpha") && !plain.contains("Zellij (")
+        })
+        .expect("other row missing");
+    assert!(
+        !current_line.contains("[48;2;"),
+        "cursor started on the pinned current session"
+    );
+    assert!(
+        other_line.contains("[48;2;"),
+        "no selection highlight on the first result row"
+    );
+}
+
+/// `K` kills the highlighted session and the row disappears.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn kill_session_from_list() {
+    let w = World::new("kill");
+    w.spawn("w1", "alpha");
+    w.spawn("w2", "beta");
+
+    w.open_plugin("w1");
+    w.wait_until("w1", "beta listed", |c| {
+        row_names(c).iter().any(|r| r == "beta")
+    });
+    w.key("w1", "Escape");
+    // Default cursor row is beta (first non-current).
+    w.key("w1", "K");
+
+    w.wait_sessions("w1", "beta killed", |names| names == ["alpha"]);
+    w.wait_until("w1", "beta row gone", |c| {
+        !row_names(c).iter().any(|r| r == "beta")
+    });
+}

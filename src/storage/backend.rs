@@ -155,4 +155,22 @@ pub trait Storage: Send {
     ///
     /// Returns an error if the read fails.
     fn get_all_pending_renames(&self) -> Result<Vec<(String, String)>>;
+
+    /// Records that a session named `old_name` was just renamed away.
+    ///
+    /// Zellij's peer-session cache keeps reporting the old name as a live
+    /// session for a few seconds after a rename; a fresh tombstone lets the
+    /// UI suppress that phantom row. Tombstones expire on their own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write fails.
+    fn record_rename_tombstone(&mut self, old_name: &str) -> Result<()>;
+
+    /// Returns the session names with a still-fresh rename tombstone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read fails.
+    fn get_fresh_rename_tombstones(&self) -> Result<Vec<String>>;
 }

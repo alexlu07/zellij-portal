@@ -36,6 +36,16 @@ pub enum Event {
         active_sessions: HashSet<String>,
         /// Name of the current session.
         current_session: Option<String>,
+        /// Whether `active_sessions` is a complete snapshot.
+        ///
+        /// Zellij's subscription-emitted `SessionUpdate`s can be transiently
+        /// *partial* -- carrying only the current session until the host's
+        /// peer cache warms up. Acting on a partial list is destructive: the
+        /// dedup rename would see no basename twin and rename the current
+        /// session to the bare basename, corrupting the records. Only
+        /// `get_session_list()` results (permission grant + timer poll) are
+        /// authoritative; non-authoritative updates merge without removing.
+        authoritative: bool,
     },
 
     /// Reports directories discovered by a filesystem scan (every directory
@@ -80,9 +90,20 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
         Event::SessionUpdate {
             active_sessions,
             current_session,
+            authoritative,
         } => {
             let added_count = active_sessions.difference(&state.active_sessions).count();
-            let removed_count = state.active_sessions.difference(active_sessions).count();
+            // Only an authoritative snapshot may *remove* sessions: a partial
+            // subscription update (see the `authoritative` doc) would otherwise
+            // gut `active_sessions`, and the dedup rename -- whose uniqueness
+            // suffix and collision check both read the active set -- would
+            // rename the current session to its bare basename over a twin it
+            // can no longer see.
+            let removed_count = if *authoritative {
+                state.active_sessions.difference(active_sessions).count()
+            } else {
+                0
+            };
             let current_changed = &state.current_session != current_session;
 
             tracing::debug!(
@@ -91,18 +112,25 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
                 sessions_removed = removed_count,
                 current_session = ?current_session,
                 current_changed = current_changed,
+                authoritative = authoritative,
                 "session list updated"
             );
 
             if added_count > 0 || removed_count > 0 || current_changed {
-                state.active_sessions.clone_from(active_sessions);
+                if *authoritative {
+                    state.active_sessions.clone_from(active_sessions);
+                } else {
+                    state
+                        .active_sessions
+                        .extend(active_sessions.iter().cloned());
+                }
                 state.current_session.clone_from(current_session);
-                // Deliberately do NOT prune `session_paths` here. Zellij's
-                // session list can arrive transiently incomplete (only the
-                // current session until a full refresh lands), so pruning
-                // against it would drop freshly loaded paths for live sessions.
-                // Stale entries for dead sessions are inert (rows are built from
-                // `active_sessions` only) and are cleaned on explicit kill.
+                // Deliberately do NOT prune `session_paths` here (even on
+                // authoritative updates): stale entries for dead sessions are
+                // inert (rows are built from `active_sessions` only), are
+                // cleaned on explicit kill, and keeping the old-keyed records
+                // lets frames rendered from a stale post-rename update still
+                // resolve their path and label.
                 state.apply_search_filter();
                 Ok((true, vec![]))
             } else {
@@ -291,6 +319,12 @@ fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
         actions.push(Action::PostToWorker(WorkerMessage::set_pending_rename(
             key, label,
         )));
+        // Tombstone the old name so no phantom row renders while Zellij's
+        // peer cache catches up with the rename (this plugin instance closes
+        // right after, so the next instance needs it from storage).
+        actions.push(Action::PostToWorker(
+            WorkerMessage::record_rename_tombstone(target.name.clone()),
+        ));
         if target.path.is_empty() {
             // Any queued rename was keyed by the old name; it's consumed now.
             actions.push(Action::PostToWorker(WorkerMessage::clear_pending_rename(
@@ -554,9 +588,13 @@ fn handle_worker_response(
             sessions,
             last_session,
             pending_renames,
+            rename_tombstones,
         } => {
             state.sessions_loaded = true;
             state.last_session.clone_from(last_session);
+            // Fresh tombstones: a previous instance renamed these away, and
+            // Zellij's peer cache may still report them as live sessions.
+            state.renamed_away.extend(rename_tombstones.iter().cloned());
             // Adopt every recorded path; rows are only ever built from
             // `active_sessions`, and the next `SessionUpdate` prunes
             // `session_paths` down to live sessions, so stale records here are
@@ -963,6 +1001,7 @@ mod tests {
         let event = Event::SessionUpdate {
             active_sessions: HashSet::new(),
             current_session: None,
+            authoritative: false,
         };
         let (_, actions) = handle_event(&mut state, &event).unwrap();
 
@@ -989,6 +1028,7 @@ mod tests {
                 sessions: vec![("robocup:av".to_string(), "~/a/robocup/av".to_string())],
                 last_session: Some("robocup:av".to_string()),
                 pending_renames: vec![],
+                rename_tombstones: vec![],
             }),
         )
         .unwrap();
@@ -1005,6 +1045,7 @@ mod tests {
             &Event::SessionUpdate {
                 active_sessions: just_main,
                 current_session: Some("main".to_string()),
+                authoritative: false,
             },
         )
         .unwrap();
@@ -1024,6 +1065,7 @@ mod tests {
             &Event::SessionUpdate {
                 active_sessions: full,
                 current_session: Some("main".to_string()),
+                authoritative: true,
             },
         )
         .unwrap();
@@ -1031,6 +1073,66 @@ mod tests {
             state.session_paths.get("robocup:av").map(String::as_str),
             Some("~/a/robocup/av")
         );
+    }
+
+    #[test]
+    fn partial_update_never_removes_sessions_or_triggers_bare_rename() {
+        // Regression (the AMRL/robocup revert): a partial subscription update
+        // carrying only the current session must not gut `active_sessions` --
+        // otherwise the dedup rename loses sight of the basename twin, computes
+        // the bare basename as "unique", passes the collision check, and
+        // renames the current session backwards.
+        let mut state = empty_state();
+        state.lazy_rename = true;
+        state.rename_duplicates = true;
+        for (name, path) in [
+            ("austinvilla-system", "~/P/robocup-mj/austinvilla-system"),
+            ("AMRL:austinvilla-system", "~/P/AMRL/austinvilla-system"),
+        ] {
+            state.active_sessions.insert(name.to_string());
+            state
+                .session_paths
+                .insert(name.to_string(), path.to_string());
+        }
+        state.current_session = Some("AMRL:austinvilla-system".to_string());
+        state.apply_search_filter();
+        // Fully-informed state: the current session's name is already the
+        // minimal unique suffix, nothing to rename.
+        assert!(state.pending_current_rename().is_none());
+
+        // Partial update: only the current session (cold peer cache).
+        let mut only_current = HashSet::new();
+        only_current.insert("AMRL:austinvilla-system".to_string());
+        handle_event(
+            &mut state,
+            &Event::SessionUpdate {
+                active_sessions: only_current,
+                current_session: Some("AMRL:austinvilla-system".to_string()),
+                authoritative: false,
+            },
+        )
+        .unwrap();
+
+        // The twin is still known and no bare-basename rename is produced.
+        assert!(state.active_sessions.contains("austinvilla-system"));
+        assert!(
+            state.pending_current_rename().is_none(),
+            "partial update must not trigger a rename to the bare basename"
+        );
+
+        // An authoritative snapshot still removes dead sessions.
+        let mut full = HashSet::new();
+        full.insert("AMRL:austinvilla-system".to_string());
+        handle_event(
+            &mut state,
+            &Event::SessionUpdate {
+                active_sessions: full,
+                current_session: Some("AMRL:austinvilla-system".to_string()),
+                authoritative: true,
+            },
+        )
+        .unwrap();
+        assert!(!state.active_sessions.contains("austinvilla-system"));
     }
 
     #[test]

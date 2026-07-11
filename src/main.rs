@@ -86,9 +86,22 @@ use zessionizer::{
     Action, Config, Event, KeyCode, KeyPress,
 };
 
-// Register plugin and worker with Zellij
+// Register plugin and worker with Zellij -- wasm builds only. The generated
+// entry points (notably the panic hook in `register_plugin!`'s `fn main`)
+// reference Zellij host functions that don't exist when this crate is built
+// natively (which happens so `cargo test` / integration tests can compile);
+// the rest of the plugin code below is dead-stripped in native builds.
+#[cfg(target_arch = "wasm32")]
 register_plugin!(State);
+#[cfg(target_arch = "wasm32")]
 register_worker!(ZessionizerWorker, zessionizer_worker, ZESSIONIZER_WORKER);
+
+/// Native builds exist only to typecheck and to carry the e2e test suite; the
+/// plugin itself runs as wasm inside Zellij.
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    eprintln!("zessionizer is a Zellij plugin; build it for wasm32-wasip1 (`make build`)");
+}
 
 /// Plugin state wrapper.
 ///
@@ -112,12 +125,16 @@ struct State {
     /// `Config::default_project_layout`.
     default_project_layout: Option<String>,
 
-    /// Absolute host path that the sandbox `/host` mount corresponds to.
+    /// The host's home directory, used to expand `~/`-prefixed paths into
+    /// absolute host paths before they're handed to host-side commands and
+    /// Zellij APIs (which run outside the sandbox and don't perform tilde
+    /// expansion).
     ///
-    /// Discovered once at plugin load via `get_plugin_ids().initial_cwd` and
-    /// used to expand `~/` and `/host/`-prefixed cwd paths into absolute
-    /// host paths before they're handed to Zellij APIs (which run outside
-    /// the sandbox and don't perform tilde or `/host/` expansion).
+    /// Read from the `HOME` environment variable at plugin load -- Zellij's
+    /// WASI context inherits the server's env. NOT `initial_cwd`: that is the
+    /// per-session server's start directory (a project dir for sessions
+    /// zessionizer creates), which made every `~` expansion -- session cwds,
+    /// scan roots -- silently wrong outside home-started sessions.
     host_home: PathBuf,
 
     /// When set, hide all floating panes in the session being left, immediately
@@ -207,12 +224,13 @@ impl ZellijPlugin for State {
             .clone_from(&config.default_project_layout);
         self.hide_floating_panes = config.hide_floating_panes;
 
-        let plugin_ids = get_plugin_ids();
-        tracing::debug!(
-            initial_cwd = %plugin_ids.initial_cwd.display(),
-            "captured host home directory"
-        );
-        self.host_home = plugin_ids.initial_cwd;
+        // `HOME` is inherited from the zellij server's env by the WASI
+        // context. `initial_cwd` (the session server's start directory) is
+        // only a last-resort fallback -- it equals home just for sessions
+        // launched from home.
+        self.host_home =
+            std::env::var("HOME").map_or_else(|_| get_plugin_ids().initial_cwd, PathBuf::from);
+        tracing::debug!(host_home = %self.host_home.display(), "captured host home directory");
 
         tracing::debug!("plugin load complete - waiting for permissions");
     }
@@ -263,7 +281,8 @@ impl ZellijPlugin for State {
                 self.map_command_result_event(exit_code, stdout, stderr)
             }
             zellij_tile::prelude::Event::SessionUpdate(session_infos, _resurrectable_sessions) => {
-                Self::map_session_update_event(&session_infos)
+                // Subscription-emitted: possibly partial (non-authoritative).
+                Self::map_session_update_event(&session_infos, false)
             }
             zellij_tile::prelude::Event::Timer(_) => {
                 set_timeout(Self::SESSION_REFRESH_INTERVAL_SECS);
@@ -272,7 +291,7 @@ impl ZellijPlugin for State {
                 self.app.projects_loaded = true;
                 self.app.sessions_loaded = true;
                 match get_session_list() {
-                    Ok(snapshot) => Self::map_session_update_event(&snapshot.live_sessions),
+                    Ok(snapshot) => Self::map_session_update_event(&snapshot.live_sessions, true),
                     Err(e) => {
                         tracing::debug!(error = %e, "get_session_list failed; skipping refresh");
                         return false;
@@ -390,7 +409,10 @@ impl State {
         rename_session(&r.new);
         // Re-key in-memory references before Zellij's next SessionUpdate (which
         // carries the new name) so the path record isn't pruned as "dead".
+        // (This also tombstones the old name in memory; persist it below so a
+        // subsequent instance suppresses the peer-cache phantom too.)
         self.app.apply_current_rename(&r.old, &r.new);
+        self.post_worker_message(&WorkerMessage::record_rename_tombstone(r.old.clone()));
         if r.path.is_empty() {
             // Orphan: its custom name is keyed by session name, so re-key the
             // persisted entry from the old name to the new one (the in-memory
@@ -498,7 +520,7 @@ impl State {
                 // until the first timer tick ~1s later.
                 let rendered = match get_session_list() {
                     Ok(snapshot) => {
-                        let event = Self::map_session_update_event(&snapshot.live_sessions);
+                        let event = Self::map_session_update_event(&snapshot.live_sessions, true);
                         self.dispatch(&event)
                     }
                     Err(e) => {
@@ -592,7 +614,16 @@ impl State {
     }
 
     /// Maps session update events to application events.
-    fn map_session_update_event(session_infos: &[zellij_tile::prelude::SessionInfo]) -> Event {
+    ///
+    /// `authoritative` distinguishes complete snapshots (`get_session_list()`
+    /// results) from Zellij's subscription-emitted updates, which can carry
+    /// only the current session until the host's peer cache warms up. Partial
+    /// updates must never remove sessions from the app's view (see the
+    /// `Event::SessionUpdate` docs).
+    fn map_session_update_event(
+        session_infos: &[zellij_tile::prelude::SessionInfo],
+        authoritative: bool,
+    ) -> Event {
         tracing::debug!(session_count = session_infos.len(), "session update event");
         let active_sessions = session_infos.iter().map(|s| s.name.clone()).collect();
         let current_session = session_infos
@@ -602,6 +633,7 @@ impl State {
         Event::SessionUpdate {
             active_sessions,
             current_session,
+            authoritative,
         }
     }
 

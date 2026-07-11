@@ -218,7 +218,7 @@ Zessionizer automatically discovers projects through real-time filesystem monito
    - Directories containing a `.git` folder (Git repositories)
    - Directories containing a `.zessionizer` marker file (non-Git projects)
 5. Discovered projects are:
-   - Stored in a local JSON file (`~/.local/share/zellij/zessionizer/projects.json`)
+   - Stored in a JSON file in Zellij's per-plugin cache dir (the `/cache` mount: `<zellij cache dir>/<plugin-url>/plugin_cache/projects.json`)
    - Ranked by frecency score (frequency + recency)
    - Automatically added without duplicates
 
@@ -287,7 +287,7 @@ make uninstall
 To also remove the storage data:
 
 ```bash
-rm -rf ~/.local/share/zellij/zessionizer
+rm -rf "$HOME/Library/Caches/org.Zellij-Contributors.Zellij"/*/file*zessionizer*   # macOS; on Linux under ~/.cache/zellij
 ```
 
 ## Contributing

@@ -101,6 +101,7 @@ worker_message_builders! {
     set_last_session(SetLastSession { name: String }),
     set_pending_rename(SetPendingRename { key: String, name: String }),
     clear_pending_rename(ClearPendingRename { key: String }),
+    record_rename_tombstone(RecordRenameTombstone { name: String }),
 }
 
 /// Messages sent from the main thread to the worker thread.
@@ -207,6 +208,18 @@ pub enum WorkerMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         trace_context: Option<TraceContext>,
     },
+
+    /// Record that a session was just renamed away from `name`, so phantom
+    /// rows for the old name (Zellij's peer cache lags a rename by a few
+    /// seconds) can be suppressed across plugin instances.
+    RecordRenameTombstone {
+        /// The old session name that was renamed away.
+        name: String,
+
+        /// Trace context for linking spans across threads.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trace_context: Option<TraceContext>,
+    },
 }
 
 /// Responses sent from the worker thread back to the main thread.
@@ -253,6 +266,10 @@ pub enum WorkerResponse {
         /// Stored custom names as `(identity_key, display_label)` pairs, where
         /// the key is a directory path or an orphan's session name.
         pending_renames: Vec<(String, String)>,
+
+        /// Old session names with a fresh rename tombstone: rows under these
+        /// names are Zellij peer-cache phantoms and are suppressed.
+        rename_tombstones: Vec<String>,
     },
 
     /// An error occurred during the worker operation.

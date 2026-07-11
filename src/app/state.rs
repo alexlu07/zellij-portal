@@ -108,6 +108,18 @@ pub struct AppState {
     /// suppressing duplicate auto-disambiguation.
     pub pending_renames: HashMap<String, String>,
 
+    /// Old session names recently renamed away (fresh rename tombstones).
+    ///
+    /// Zellij's peer-session cache keeps reporting a renamed session under its
+    /// old name as a live peer for a few seconds -- in `get_session_list`
+    /// snapshots and subscription updates alike -- which would render a
+    /// phantom row for a session that no longer exists. Rows under these names
+    /// are suppressed until the cache converges. Populated by
+    /// [`apply_current_rename`](Self::apply_current_rename) and from storage
+    /// (tombstones expire there, so a fresh instance only inherits recent
+    /// ones).
+    pub renamed_away: HashSet<String>,
+
     /// Active inline rename prompt, if any.
     ///
     /// When `Some`, the search bar is repurposed as a rename input pre-filled
@@ -184,6 +196,7 @@ impl AppState {
             current_session: None,
             last_session: None,
             pending_renames: HashMap::new(),
+            renamed_away: HashSet::new(),
             rename_prompt: None,
             lazy_rename: false,
             rename_duplicates: false,
@@ -395,6 +408,12 @@ impl AppState {
 
         for name in &self.active_sessions {
             let is_current = current == Some(name);
+            // A non-current session under a freshly renamed-away name is a
+            // Zellij peer-cache phantom (the rename hasn't propagated yet);
+            // don't list a row for a session that no longer exists.
+            if !is_current && self.renamed_away.contains(name) {
+                continue;
+            }
             let path = self.session_paths.get(name).cloned().unwrap_or_default();
             let display = self.display_label(name, &path, &known_paths);
 
@@ -662,6 +681,9 @@ impl AppState {
         if let Some(label) = self.pending_renames.get(old).cloned() {
             self.pending_renames.insert(new.to_string(), label);
         }
+        // Zellij's peer cache will keep reporting the old name as live for a
+        // few seconds; tombstone it so no phantom row renders meanwhile.
+        self.renamed_away.insert(old.to_string());
         if self.active_sessions.remove(old) {
             self.active_sessions.insert(new.to_string());
         }
@@ -793,9 +815,10 @@ impl AppState {
         };
 
         // A lazy rename (custom *or* dedup) is queued for this session: its real
-        // name doesn't yet match the name it'll converge to. The current session
-        // already shows its own marker, so don't double-mark it.
-        let is_pending_rename = !is_current_session && {
+        // name doesn't yet match the name it'll converge to. Sessions screen
+        // only -- picker rows are directories, not sessions -- and the current
+        // session already shows its own marker, so don't double-mark it.
+        let is_pending_rename = matches!(self.screen, Screen::Sessions) && !is_current_session && {
             let known = self.active_session_paths();
             self.desired_rename(&project.name, &project.path, &known)
                 .is_some()
@@ -1204,6 +1227,32 @@ mod tests {
         assert_eq!(state.filtered_projects[0].name, "cur");
         assert_eq!(state.selected_project().unwrap().name, first);
         assert_ne!(state.selected_project().unwrap().name, "cur");
+    }
+
+    #[test]
+    fn renamed_away_session_row_is_suppressed() {
+        // After a rename, Zellij's peer cache keeps reporting the old name as
+        // a live session for a few seconds. A fresh tombstone suppresses that
+        // phantom row -- but never the current session itself.
+        let mut state = sessions_state(&[("cur", ""), ("alpha", ""), ("beta", "")]);
+        state.current_session = Some("cur".to_string());
+        state.renamed_away.insert("alpha".to_string());
+        state.apply_search_filter();
+
+        let names: Vec<&str> = state
+            .filtered_projects
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert!(!names.contains(&"alpha"), "phantom row listed: {names:?}");
+        assert!(names.contains(&"beta"));
+        assert!(names.contains(&"cur"));
+
+        // The current session is always listed, tombstone or not (a stale
+        // update can transiently flip the current name back to the old one).
+        state.renamed_away.insert("cur".to_string());
+        state.apply_search_filter();
+        assert!(state.filtered_projects.iter().any(|p| p.name == "cur"));
     }
 
     #[test]

@@ -191,13 +191,14 @@ impl ZessionizerWorker {
             let sessions = storage.get_all_sessions()?;
             let last_session = storage.get_last_session()?;
             let pending_renames = storage.get_all_pending_renames()?;
-            Ok((sessions, last_session, pending_renames))
+            let rename_tombstones = storage.get_fresh_rename_tombstones()?;
+            Ok((sessions, last_session, pending_renames, rename_tombstones))
         });
 
         Self::handle_db_result(
             "load sessions",
             result,
-            |(records, last_session, pending_renames)| {
+            |(records, last_session, pending_renames, rename_tombstones)| {
                 let sessions: Vec<(String, String)> = records
                     .into_iter()
                     .map(|r| (r.name, r.project_path))
@@ -206,12 +207,14 @@ impl ZessionizerWorker {
                     session_count = sessions.len(),
                     last_session = ?last_session,
                     pending_rename_count = pending_renames.len(),
+                    tombstone_count = rename_tombstones.len(),
                     "sessions loaded from storage"
                 );
                 WorkerResponse::SessionsLoaded {
                     sessions,
                     last_session,
                     pending_renames,
+                    rename_tombstones,
                 }
             },
         )
@@ -269,6 +272,20 @@ impl ZessionizerWorker {
         )
     }
 
+    /// Handles the `RecordRenameTombstone` message (a session was renamed away
+    /// from `name`).
+    fn handle_record_rename_tombstone(&mut self, name: &str) -> WorkerResponse {
+        Self::handle_db_result(
+            "record rename tombstone",
+            self.get_storage()
+                .and_then(|storage| storage.record_rename_tombstone(name)),
+            |()| {
+                tracing::debug!(name = %name, "rename tombstone recorded");
+                WorkerResponse::SessionsSynced { count: 1 }
+            },
+        )
+    }
+
     /// Attaches the parent trace context from a message to the current thread.
     ///
     /// This function reconstructs the OpenTelemetry context from the serialized
@@ -290,7 +307,8 @@ impl ZessionizerWorker {
             | WorkerMessage::RecordSession { trace_context, .. }
             | WorkerMessage::SetLastSession { trace_context, .. }
             | WorkerMessage::SetPendingRename { trace_context, .. }
-            | WorkerMessage::ClearPendingRename { trace_context, .. } => trace_context,
+            | WorkerMessage::ClearPendingRename { trace_context, .. }
+            | WorkerMessage::RecordRenameTombstone { trace_context, .. } => trace_context,
         }
         .as_ref()?;
 
@@ -347,6 +365,10 @@ impl ZessionizerWorker {
             }
 
             WorkerMessage::ClearPendingRename { key, .. } => self.handle_clear_pending_rename(&key),
+
+            WorkerMessage::RecordRenameTombstone { name, .. } => {
+                self.handle_record_rename_tombstone(&name)
+            }
         }
     }
 }
@@ -382,6 +404,7 @@ pub fn read_snapshot() -> Result<(WorkerResponse, WorkerResponse)> {
         .collect();
     let last_session = storage.get_last_session()?;
     let pending_renames = storage.get_all_pending_renames()?;
+    let rename_tombstones = storage.get_fresh_rename_tombstones()?;
 
     Ok((
         WorkerResponse::ProjectsLoaded { projects },
@@ -389,6 +412,7 @@ pub fn read_snapshot() -> Result<(WorkerResponse, WorkerResponse)> {
             sessions,
             last_session,
             pending_renames,
+            rename_tombstones,
         },
     ))
 }

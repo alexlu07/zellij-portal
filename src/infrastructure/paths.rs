@@ -1,23 +1,27 @@
 //! Path helpers for the Zellij plugin sandbox.
 //!
-//! Zellij plugins run in a WASI sandbox where the host filesystem is mounted
-//! under `/host`. In practice `/host` corresponds to the cwd of the last
-//! focused terminal pane (or the directory Zellij was launched from), which
-//! is typically the user's home directory.
+//! Zellij plugins run in a WASI sandbox with four mounts: `/host` (the
+//! plugin's cwd -- the directory the *session's server* was started from, NOT
+//! the user's home), `/data` (per-instance, wiped on unload), `/cache`
+//! (per-plugin-URL, **stable across sessions and instances** -- where storage
+//! lives), and `/tmp`.
 //!
 //! Three path forms appear in this codebase:
 //! - **User-visible** (`~/Projects/foo`): how paths are stored and displayed.
-//! - **Sandbox** (`/host/Projects/foo`): used when invoking host commands
-//!   (notably `find`) and when the plugin reads/writes the host filesystem.
-//! - **Absolute host** (`/Users/alice/Projects/foo`): required by Zellij APIs
-//!   that run *outside* the sandbox (notably `switch_session_with_layout`,
-//!   which receives the cwd via the protobuf bridge and resolves it on the
-//!   host -- where `~` and `/host` are both meaningless).
+//! - **Sandbox** (`/host/Projects/foo`): used when the plugin reads/writes
+//!   the host filesystem through its cwd mount. Only valid when `/host`
+//!   happens to contain the target -- see [`to_sandbox_path`].
+//! - **Absolute host** (`/Users/alice/Projects/foo`): required by host-side
+//!   commands (`fd`/`find` via `run_command`) and Zellij APIs that run
+//!   *outside* the sandbox (notably `switch_session_with_layout`, which
+//!   receives the cwd via the protobuf bridge and resolves it on the host --
+//!   where `~` and `/host` are both meaningless).
 //!
 //! [`to_sandbox_path`] and [`from_sandbox_path`] swap between the first two.
 //! [`expand_to_host_path`] takes a user-visible path and the host's home
-//! directory (sourced once at plugin load via `get_plugin_ids().initial_cwd`)
-//! and produces the third.
+//! directory (sourced at plugin load from the `HOME` environment variable,
+//! which Zellij's WASI context inherits from the server process) and produces
+//! the third.
 
 use std::path::{Path, PathBuf};
 
@@ -26,13 +30,17 @@ const TILDE_PREFIX: &str = "~/";
 const SANDBOX_ROOT: &str = "/host";
 const SANDBOX_PREFIX: &str = "/host/";
 
-/// Returns the data directory for Zessionizer storage.
+/// Returns the data directory for Zessionizer storage: the `/cache` mount.
 ///
-/// Located at `/host/.local/share/zellij/zessionizer`, i.e.
-/// `~/.local/share/zellij/zessionizer` on the host.
+/// `/cache` is the only sandbox mount that is stable across sessions and
+/// instances: Zellij maps it to `ZELLIJ_CACHE_DIR/<plugin-url>/plugin_cache`,
+/// keyed by the plugin's URL. Storage must NOT live under `/host` -- that
+/// mount is the per-session server's start directory, so `/host`-based
+/// storage silently fragments into a different file per session (renames and
+/// session->path records written in one session then don't exist in another).
 #[must_use]
 pub fn get_data_dir() -> PathBuf {
-    PathBuf::from("/host/.local/share/zellij").join("zessionizer")
+    PathBuf::from("/cache")
 }
 
 /// Converts a user-visible path (`~/...`) to its in-sandbox form (`/host/...`).
@@ -97,8 +105,11 @@ pub fn from_host_path(path: &str, host_home: &Path) -> String {
 /// an absolute host path suitable for Zellij APIs that execute outside the
 /// sandbox.
 ///
-/// `host_home` should be the value of `get_plugin_ids().initial_cwd` -- the
-/// directory that maps to `/host` inside the sandbox. The conversions are:
+/// `host_home` should be the host's home directory, read from the `HOME`
+/// environment variable at plugin load (Zellij's WASI context inherits the
+/// server's env). It must NOT be `get_plugin_ids().initial_cwd`: that is the
+/// session server's start directory, which is home only for sessions launched
+/// from home. The conversions are:
 ///
 /// | Input               | Output                          |
 /// |---------------------|---------------------------------|

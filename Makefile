@@ -1,7 +1,7 @@
 # Zessionizer - Zellij Project Session Manager
 # Makefile for building and installing the plugin
 
-.PHONY: help build install clean test check uninstall all
+.PHONY: help build install clean test e2e check uninstall all
 
 # Default target
 .DEFAULT_GOAL := help
@@ -10,7 +10,9 @@
 PLUGIN_NAME := zessionizer
 WASM_TARGET := wasm32-wasip1
 PLUGIN_DIR := $(HOME)/.config/zellij/plugins
-DATA_DIR := $(HOME)/.local/share/zellij/zessionizer
+# Storage lives in Zellij's per-plugin cache mount (/cache inside the sandbox):
+# <zellij cache dir>/<plugin-url>/plugin_cache/projects.json
+DATA_DIR := (zellij cache dir, per plugin URL)
 BUILD_DIR := target/$(WASM_TARGET)/release
 WASM_FILE := $(BUILD_DIR)/$(PLUGIN_NAME).wasm
 
@@ -35,7 +37,6 @@ build: ## Build the plugin WASM binary
 install: build ## Build and install the plugin to Zellij plugins directory
 	@echo "Installing plugin to $(PLUGIN_DIR)..."
 	@mkdir -p $(PLUGIN_DIR)
-	@mkdir -p $(DATA_DIR)
 	@cp $(WASM_FILE) $(PLUGIN_DIR)/
 	@echo "✓ Plugin installed successfully!"
 	@echo ""
@@ -49,8 +50,8 @@ uninstall: ## Remove the plugin from Zellij plugins directory
 	@rm -f $(PLUGIN_DIR)/$(PLUGIN_NAME).wasm
 	@echo "✓ Plugin uninstalled"
 	@echo ""
-	@echo "Note: Data directory $(DATA_DIR) was not removed."
-	@echo "To remove all data, run: rm -rf $(DATA_DIR)"
+	@echo "Note: Storage data was not removed. It lives in Zellij's cache dir"
+	@echo "under the plugin's URL: <zellij cache>/<plugin-url>/plugin_cache/"
 
 clean: ## Remove build artifacts
 	@echo "Cleaning build artifacts..."
@@ -60,6 +61,10 @@ clean: ## Remove build artifacts
 test: ## Run all tests
 	@echo "Running tests..."
 	@cargo test --all
+
+e2e: build ## Run end-to-end tests against real zellij inside tmux
+	@echo "Running e2e tests (requires tmux + zellij on PATH)..."
+	@cargo test --test e2e -- --ignored --test-threads=1 --nocapture
 
 check: ## Run cargo check to verify the code compiles
 	@echo "Checking code..."
