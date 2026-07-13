@@ -79,7 +79,10 @@ use std::path::PathBuf;
 use zellij_tile::prelude::*;
 use zellij_tile::shim::post_message_to;
 
-use zessionizer::worker::{WorkerMessage, WorkerResponse, ZessionizerWorker};
+use zessionizer::worker::{WorkerMessage, WorkerResponse};
+// Only the cfg-gated `register_worker!` below needs the worker type itself.
+#[cfg(target_arch = "wasm32")]
+use zessionizer::worker::ZessionizerWorker;
 use zessionizer::{
     handle_event,
     infrastructure::{expand_to_host_path, from_host_path, layout, layout::BUILTIN_LAYOUT},

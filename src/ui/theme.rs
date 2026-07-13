@@ -93,6 +93,49 @@ pub struct ThemeColors {
 
     /// Active session indicator color.
     pub active_session_fg: String,
+
+    // Footer mode-badge colors. Serde-defaulted so existing theme files keep
+    // parsing; these become theme-driven when theming moves to Zellij's
+    // palette (roadmap: "Theme colors").
+    /// Badge text color (shared by all mode badges).
+    #[serde(default = "default_mode_badge_fg")]
+    pub mode_badge_fg: String,
+    /// NORMAL badge background.
+    #[serde(default = "default_mode_normal_bg")]
+    pub mode_normal_bg: String,
+    /// INSERT badge background.
+    #[serde(default = "default_mode_insert_bg")]
+    pub mode_insert_bg: String,
+    /// VISUAL badge background.
+    #[serde(default = "default_mode_visual_bg")]
+    pub mode_visual_bg: String,
+    /// REPLACE badge background.
+    #[serde(default = "default_mode_replace_bg")]
+    pub mode_replace_bg: String,
+    /// RENAME badge background.
+    #[serde(default = "default_mode_rename_bg")]
+    pub mode_rename_bg: String,
+}
+
+// Catppuccin-mocha accents (base text on a colored block), matching the
+// bundled default theme until theming is reworked.
+fn default_mode_badge_fg() -> String {
+    "#1e1e2e".to_string()
+}
+fn default_mode_normal_bg() -> String {
+    "#89b4fa".to_string() // blue
+}
+fn default_mode_insert_bg() -> String {
+    "#a6e3a1".to_string() // green
+}
+fn default_mode_visual_bg() -> String {
+    "#cba6f7".to_string() // mauve
+}
+fn default_mode_replace_bg() -> String {
+    "#f38ba8".to_string() // red
+}
+fn default_mode_rename_bg() -> String {
+    "#fab387".to_string() // peach
 }
 
 impl Theme {

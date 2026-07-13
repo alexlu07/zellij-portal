@@ -8,7 +8,7 @@ use crate::ui::theme::Theme;
 use crate::ui::viewmodel::SearchBarInfo;
 
 /// Horizontal margin for the search box (spaces on left and right).
-const SEARCH_BOX_MARGIN: usize = 5;
+const SEARCH_BOX_MARGIN: usize = 1;
 
 /// Renders the search input box at the specified row.
 ///

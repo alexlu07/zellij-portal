@@ -1,45 +1,12 @@
 //! Table component renderer.
 //!
-//! This module renders the project/session list as a two-column table with
-//! NAME and PATH columns. It supports selection highlighting and fuzzy match
-//! highlighting.
+//! This module renders the project/session list as name + path rows (no
+//! column header line -- the split is self-evident). It supports selection
+//! highlighting and fuzzy match highlighting.
 
 use crate::ui::helpers::{self, position_cursor};
 use crate::ui::theme::Theme;
 use crate::ui::viewmodel::DisplayItem;
-
-/// Renders the table column headers at the specified row.
-///
-/// Displays "NAME" and "PATH" column headers with bold styling and theme colors.
-/// Uses fixed column width (37 characters for NAME).
-///
-/// # Parameters
-///
-/// * `row` - Row position to render the headers (1-indexed)
-/// * `theme` - Active color theme
-///
-/// # Returns
-///
-/// The next available row position (row + 1)
-///
-/// # Example
-///
-/// ```rust
-/// use crate::ui::components::table::render_table_headers;
-/// use crate::ui::Theme;
-///
-/// let theme = Theme::default();
-/// let next_row = render_table_headers(1, &theme);
-/// // Output: "NAME                                 PATH"
-/// ```
-pub fn render_table_headers(row: usize, theme: &Theme) -> usize {
-    position_cursor(row, 1);
-    print!("{}", Theme::bold());
-    print!("{}", Theme::fg(&theme.colors.header_fg));
-    print!("{:<37} {:<}", "NAME", "PATH");
-    print!("{}", Theme::reset());
-    row + 1
-}
 
 /// Renders all table rows starting at the specified row.
 ///
@@ -95,8 +62,11 @@ pub fn render_table_rows(row: usize, items: &[DisplayItem], theme: &Theme, cols:
 /// # Layout
 ///
 /// ```text
-/// NAME (up to 35 chars) [2 spaces] PATH (variable) [padding to fill line]
+/// marker (2 chars) NAME (up to 35 chars) PATH (variable) [padding to fill line]
 /// ```
+///
+/// Every row starts with a fixed 2-char marker column (`* ` current session,
+/// `~ ` pending rename, spaces otherwise) so names align across rows.
 ///
 /// # Styling Precedence
 ///
@@ -116,23 +86,22 @@ fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) 
         print!("{}", Theme::fg(&theme.colors.text_normal));
     }
 
-    // Row marker: "* " for the current session, "~ " for a queued (pending)
-    // rename. Mutually exclusive (a current row never shows pending).
+    // Fixed-width marker column: "* " for the current session, "~ " for a
+    // queued (pending) rename, spaces otherwise -- so names align across rows.
+    // The markers are mutually exclusive (a current row never shows pending).
     let indicator = if item.is_current_session {
         "* "
     } else if item.is_pending_rename {
         "~ "
     } else {
-        ""
+        "  "
     };
-    if !indicator.is_empty() {
-        print!("{}", Theme::fg(&theme.colors.active_session_fg));
-        print!("{indicator}");
-        if item.is_selected {
-            print!("{}", Theme::fg(&theme.colors.selection_fg));
-        } else {
-            print!("{}", Theme::fg(&theme.colors.text_normal));
-        }
+    print!("{}", Theme::fg(&theme.colors.active_session_fg));
+    print!("{indicator}");
+    if item.is_selected {
+        print!("{}", Theme::fg(&theme.colors.selection_fg));
+    } else {
+        print!("{}", Theme::fg(&theme.colors.text_normal));
     }
 
     if item.highlight_ranges.is_empty() {
@@ -146,8 +115,7 @@ fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) 
         );
     }
 
-    let indicator_len = indicator.chars().count();
-    let name_visual_len = item.name.len().min(35) + indicator_len;
+    let name_visual_len = item.name.len().min(35) + indicator.len();
     print!("{}", " ".repeat(37_usize.saturating_sub(name_visual_len)));
 
     if item.path_highlight_ranges.is_empty() {

@@ -279,16 +279,16 @@ keybinds {{
     }
 
     /// Opens the plugin with Alt-s, granting permissions if this is the
-    /// world's first open, and waits for the search bar.
+    /// world's first open, and waits for the sessions screen title.
     fn open_plugin(&self, window: &str) {
         self.key(window, "M-s");
         let cap = self.wait_until(window, "plugin pane (or permission prompt)", |c| {
-            c.contains("Search: ") || c.contains("Allow? (y/n)")
+            c.contains("Sessions (") || c.contains("Allow? (y/n)")
         });
         if cap.contains("Allow? (y/n)") {
             self.key(window, "y");
             self.wait_until(window, "plugin pane after permission grant", |c| {
-                c.contains("Search: ")
+                c.contains("Sessions (")
             });
         }
     }
@@ -374,16 +374,16 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Extracts the NAME column of the plugin's session/picker table from a plain
-/// capture: every row between the `NAME` header and the footer, with the
-/// `* `/`~ ` markers stripped.
+/// Extracts the name column of the plugin's session/picker list from a plain
+/// capture: every row between the search box's bottom border (`└...┘`) and
+/// the footer mode badge, with the `* `/`~ ` markers stripped.
 fn row_names(capture: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut in_table = false;
     for raw in capture.lines() {
         let inner = raw.trim().trim_matches('│').trim();
         if !in_table {
-            if inner.starts_with("NAME") {
+            if inner.starts_with('└') {
                 in_table = true;
             }
             continue;
@@ -391,8 +391,8 @@ fn row_names(capture: &str) -> Vec<String> {
         if inner.contains("INSERT")
             || inner.contains("NORMAL")
             || inner.contains("VISUAL")
+            || inner.contains("REPLACE")
             || inner.contains("RENAME")
-            || inner.starts_with('└')
         {
             break;
         }
@@ -610,6 +610,28 @@ fn cold_open_cursor_starts_below_current() {
     assert!(
         other_line.contains("[48;2;"),
         "no selection highlight on the first result row"
+    );
+
+    // `?` in normal mode opens the keybinding overlay; the dismissing key is
+    // swallowed (a `j` must close the help without also moving the cursor).
+    w.key("w1", "Escape");
+    w.key("w1", "?");
+    w.wait_until("w1", "help overlay", |c| c.contains("Keybindings"));
+    w.key("w1", "j");
+    w.wait_until("w1", "list restored after help", |c| {
+        !c.contains("Keybindings") && c.contains("* solo")
+    });
+    let ansi = w.capture_ansi("w1");
+    let other_line = ansi
+        .lines()
+        .find(|l| {
+            let plain = strip_ansi(l);
+            plain.contains("alpha") && !plain.contains("Zellij (")
+        })
+        .expect("other row missing after help");
+    assert!(
+        other_line.contains("[48;2;"),
+        "the help-dismissing key leaked into list navigation"
     );
 }
 

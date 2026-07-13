@@ -1,0 +1,50 @@
+# Roadmap
+
+Living doc — add ideas anywhere, anyone can edit. Items get checked off (`[x]`) when done,
+with a short note if the outcome differs from the original idea. Details/open questions go
+in a nested bullet under the item.
+
+## Queued
+
+- [x] UI and help-text cleanup
+  - footer is now a colored mode badge + minimal hint (`? help` in normal, badge-only elsewhere)
+  - `?` in normal mode opens a full keybinding reference overlay; any key closes it
+  - dropped the NAME/PATH column header row; fixed 2-char marker column aligns names
+  - search prompt is `> `, box margin tightened
+- [ ] Theme colors
+  - pull colors from the active Zellij theme instead of hardcoding
+  - also fixes the too-dim session-list separator
+- [ ] Zellij layout support
+  - new sessions default to the layout set in the user's zellij config.kdl (incl. builtin layouts)
+  - plus a way to specify a custom layout
+- [ ] Start-mode config
+  - config option: open the plugin in normal vs insert mode
+- [ ] Pathless session creation
+  - create a session with a bare name and no cwd (picker affordance or separate prompt)
+  - reuse the `/`→`:` naming rules from rename/create
+- [ ] Faster initial session loading
+  - ~1s of inaccurate data after open: startup `get_session_list()` returns partial data while
+    zellij's peer cache is cold; first accurate snapshot arrives at the 1s Timer poll
+  - idea: rapid early polls (~100–200ms) until an authoritative snapshot lands, then back off
+
+## Ideas / unscoped
+
+(dump new ideas here, promote to Queued when ready)
+
+## Parked decisions
+
+- Ctrl-n/Ctrl-p list-nav is shadowed by Zellij's default resize/move keybinds — rebind,
+  document a keybind override, or drop them (j/k in normal mode works)
+- Stale fragmented storage dirs can be deleted: `~/Desktop/.local/share/zellij` and
+  `~/.local/share/zellij/zessionizer` (keep `~/.local/share/zellij/plugins`)
+
+## Done
+
+- [x] Telescope-style rework: persistent vim search bar, sessions + picker screens
+- [x] Path-based discovery (fd), collision-safe session naming
+- [x] Full session listing incl. orphans; current session pinned/non-selectable
+- [x] Rename (`gr`, lazy rename for non-current sessions), kill (`K`)
+- [x] Floating-pane cleanup: `close_self()` on switch + opt-in `hide_floating_panes` config
+- [x] Rename/duplicate bug round: stable storage in /cache, authoritative session updates,
+      rename tombstones (phantom rows), path-based switch-vs-create (duplicate sessions)
+- [x] Real-Zellij e2e suite (`make e2e`): tmux-driven, isolated worlds, 6 tests

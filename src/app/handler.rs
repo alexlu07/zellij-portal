@@ -187,6 +187,14 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
 
 /// Routes a keypress through the search-bar editor and acts on the outcome.
 fn route_key(state: &mut AppState, key: KeyPress) -> Result<(bool, Vec<Action>)> {
+    // While the `?` overlay is open, any key just closes it -- the key must
+    // not also reach the editor (pressing `d` to dismiss shouldn't arm an
+    // operator).
+    if state.help_open {
+        state.help_open = false;
+        return Ok((true, vec![]));
+    }
+
     let outcome = state.editor.handle_key(key);
 
     // While an inline rename prompt is open the bar is a name input, not a
@@ -241,6 +249,10 @@ fn route_key(state: &mut AppState, key: KeyPress) -> Result<(bool, Vec<Action>)>
             }
         }
         EditorOutcome::ListCommand(ListCmd::Kill) => do_kill(state),
+        EditorOutcome::ListCommand(ListCmd::Help) => {
+            state.help_open = true;
+            Ok((true, vec![]))
+        }
     }
 }
 
@@ -1348,6 +1360,38 @@ mod tests {
         handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
         let (_, actions) = handle_event(&mut state, &Event::Key(KeyPress::ch('q'))).unwrap();
         assert!(matches!(actions.as_slice(), [Action::CloseFocus]));
+    }
+
+    #[test]
+    fn question_mark_opens_help_and_dismiss_key_never_reaches_editor() {
+        let mut state = empty_state();
+        // Give the editor some text so a leaked operator would be observable.
+        for c in "hello".chars() {
+            handle_event(&mut state, &Event::Key(KeyPress::ch(c))).unwrap();
+        }
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('0'))).unwrap();
+
+        let (render, actions) = handle_event(&mut state, &Event::Key(KeyPress::ch('?'))).unwrap();
+        assert!(render);
+        assert!(actions.is_empty());
+        assert!(state.help_open);
+
+        // Dismiss with 'd'. If it leaked into the editor it would arm a delete
+        // operator and the following 'w' would delete a word.
+        let (render, _) = handle_event(&mut state, &Event::Key(KeyPress::ch('d'))).unwrap();
+        assert!(render);
+        assert!(!state.help_open);
+        handle_event(&mut state, &Event::Key(KeyPress::ch('w'))).unwrap();
+        assert_eq!(state.query(), "hello");
+    }
+
+    #[test]
+    fn question_mark_in_insert_types_literally() {
+        let mut state = empty_state();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('?'))).unwrap();
+        assert!(!state.help_open);
+        assert_eq!(state.query(), "?");
     }
 
     #[test]

@@ -61,9 +61,9 @@ pub fn render(state: &AppState, rows: usize, cols: usize) {
 /// Renders a view model with mode-specific layout.
 ///
 /// Chooses rendering strategy based on view model state:
+/// - Help overlay open: keybinding reference, replacing everything
 /// - Empty state: Centered message display
-/// - Search mode: Header, search bar, table, footer
-/// - Normal mode: Header, table, footer
+/// - Otherwise: header, search bar, table, footer
 ///
 /// # Parameters
 ///
@@ -72,6 +72,11 @@ pub fn render(state: &AppState, rows: usize, cols: usize) {
 /// * `rows` - Terminal height in rows
 /// * `cols` - Terminal width in columns
 fn render_viewmodel(vm: &UIViewModel, theme: &Theme, rows: usize, cols: usize) {
+    if vm.show_help {
+        components::render_help_overlay(theme, rows, cols);
+        return;
+    }
+
     if let Some(empty) = &vm.empty_state {
         components::render_empty_state(empty, theme, cols);
         return;
@@ -79,7 +84,5 @@ fn render_viewmodel(vm: &UIViewModel, theme: &Theme, rows: usize, cols: usize) {
 
     if let Some(search) = &vm.search_bar {
         components::render_search_mode(vm, search, theme, cols, rows);
-    } else {
-        components::render_normal_mode(vm, theme, cols, rows);
     }
 }

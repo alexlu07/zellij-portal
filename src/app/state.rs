@@ -142,6 +142,11 @@ pub struct AppState {
     /// was rejected). Cleared on the next screen transition.
     pub hint: Option<String>,
 
+    /// Whether the `?` keybinding-reference overlay is open. While set, the
+    /// overlay replaces the whole UI and the next keypress (whatever it is)
+    /// closes it without reaching the editor.
+    pub help_open: bool,
+
     /// Whether the first `ProjectsLoaded` worker response has arrived. Until both
     /// this and [`sessions_loaded`](Self::sessions_loaded) are set, the list is
     /// rendered as "loading" so the user never sees the pre-frecency, pre-path
@@ -201,6 +206,7 @@ impl AppState {
             lazy_rename: false,
             rename_duplicates: false,
             hint: None,
+            help_open: false,
             projects_loaded: false,
             sessions_loaded: false,
         }
@@ -713,6 +719,7 @@ impl AppState {
                     subtitle: String::new(),
                 }),
                 search_bar: Some(self.compute_search_bar()),
+                show_help: self.help_open,
             };
         }
 
@@ -724,6 +731,7 @@ impl AppState {
                 footer: self.compute_footer(),
                 empty_state: None,
                 search_bar: Some(self.compute_search_bar()),
+                show_help: self.help_open,
             };
         }
 
@@ -766,6 +774,7 @@ impl AppState {
             footer: self.compute_footer(),
             empty_state: None,
             search_bar: Some(self.compute_search_bar()),
+            show_help: self.help_open,
         }
     }
 
@@ -896,37 +905,30 @@ impl AppState {
     }
 
     fn compute_footer(&self) -> crate::ui::viewmodel::FooterInfo {
-        // The rename prompt overrides the usual mode hints. Surface the `/`->`:`
-        // normalization note, plus any rejection hint.
-        if self.rename_prompt.is_some() {
-            let base = "RENAME  Enter: apply  Esc: cancel   ( / → : in names )".to_string();
-            let keybindings = match &self.hint {
-                Some(h) => format!("{base}   ⚠ {h}"),
-                None => base,
-            };
-            return crate::ui::viewmodel::FooterInfo { keybindings };
-        }
+        use crate::ui::viewmodel::FooterMode;
 
-        let mut keybindings = match self.editor.mode() {
-            EditorMode::Insert => "INSERT  Esc: normal  Ctrl-c: close  Enter: select".to_string(),
-            EditorMode::Visual => "VISUAL  d/c: edit  Esc: normal".to_string(),
-            EditorMode::Replace => "REPLACE  Esc: normal".to_string(),
-            EditorMode::Normal => match self.screen {
-                Screen::Sessions => {
-                    "NORMAL  j/k: nav  i: insert  n: new  gr: rename  K: kill  Enter: switch  Esc: quit"
-                        .to_string()
-                }
-                Screen::Picker => {
-                    "NORMAL  j/k: nav  i: insert  Enter: create  Esc: back".to_string()
-                }
-            },
+        // Minimal by design: the full reference lives behind `?`. The rename
+        // prompt is the exception -- its keys (and the `/`->`:` normalization)
+        // aren't discoverable anywhere else while it's open.
+        let (mode, base) = if self.rename_prompt.is_some() {
+            (FooterMode::Rename, "Enter apply · Esc cancel · / → :")
+        } else {
+            match self.editor.mode() {
+                EditorMode::Normal => (FooterMode::Normal, "? help"),
+                EditorMode::Insert => (FooterMode::Insert, ""),
+                EditorMode::Visual => (FooterMode::Visual, ""),
+                EditorMode::Replace => (FooterMode::Replace, ""),
+            }
         };
 
-        if let Some(h) = &self.hint {
-            keybindings = format!("{keybindings}   ⚠ {h}");
-        }
+        // Rejection/warning hints always surface, whatever the mode.
+        let text = match &self.hint {
+            Some(h) if base.is_empty() => format!("⚠ {h}"),
+            Some(h) => format!("{base}   ⚠ {h}"),
+            None => base.to_string(),
+        };
 
-        crate::ui::viewmodel::FooterInfo { keybindings }
+        crate::ui::viewmodel::FooterInfo { mode, text }
     }
 
     fn compute_search_bar(&self) -> crate::ui::viewmodel::SearchBarInfo {
@@ -936,7 +938,7 @@ impl AppState {
             prefix: if self.rename_prompt.is_some() {
                 " Rename: "
             } else {
-                " Search: "
+                " > "
             },
             query: self.editor.text(),
             cursor: self.editor.cursor(),
@@ -948,9 +950,9 @@ impl AppState {
     /// Lines of chrome reserved above/below the result rows. The search bar is
     /// always present (the telescope model), so this is constant.
     const fn calculate_available_rows(total_rows: usize) -> usize {
-        // blank + header + border + search bar (3) + table header + border +
-        // footer = 9 lines of chrome.
-        total_rows.saturating_sub(9)
+        // blank + header + border + search bar (3) + border + footer
+        // = 8 lines of chrome.
+        total_rows.saturating_sub(8)
     }
 
     fn format_display_path(path: &str, max_width: usize) -> String {
@@ -1001,6 +1003,28 @@ mod tests {
         state.apply_search_filter();
 
         assert_eq!(state.filtered_projects[0].path, "~/Desktop/Projects");
+    }
+
+    #[test]
+    fn footer_is_minimal_badge_with_help_hint_only_in_normal() {
+        use crate::app::editor::{KeyCode, KeyPress};
+        use crate::ui::viewmodel::FooterMode;
+
+        let mut state = sessions_state(&[]);
+        // Launches in insert: badge only.
+        let footer = state.compute_footer();
+        assert_eq!(footer.mode, FooterMode::Insert);
+        assert_eq!(footer.text, "");
+
+        // Normal mode points at the `?` overlay.
+        state.editor.handle_key(KeyPress::key(KeyCode::Esc));
+        let footer = state.compute_footer();
+        assert_eq!(footer.mode, FooterMode::Normal);
+        assert_eq!(footer.text, "? help");
+
+        // A warning hint surfaces regardless of mode.
+        state.hint = Some("no".to_string());
+        assert_eq!(state.compute_footer().text, "? help   ⚠ no");
     }
 
     #[test]

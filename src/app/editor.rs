@@ -115,6 +115,8 @@ pub enum ListCmd {
     Kill,
     /// `gr` -- rename the current session.
     RenameCurrent,
+    /// `?` -- open the keybinding-reference overlay.
+    Help,
 }
 
 /// What the caller should do after handing a key to the editor.
@@ -138,7 +140,7 @@ pub enum EditorOutcome {
     /// `Esc` in normal mode -- the caller decides whether this closes the
     /// plugin (sessions screen) or pops back a screen (picker).
     Escape,
-    /// A list-level command (`n`/`K`/`gr`).
+    /// A list-level command (`n`/`K`/`gr`/`?`).
     ListCommand(ListCmd),
 }
 
@@ -565,6 +567,7 @@ impl LineEditor {
             'k' => EditorOutcome::ListNav(Dir::Up),
             'n' => EditorOutcome::ListCommand(ListCmd::NewPicker),
             'K' => EditorOutcome::ListCommand(ListCmd::Kill),
+            '?' => EditorOutcome::ListCommand(ListCmd::Help),
             _ => EditorOutcome::Noop,
         }
     }

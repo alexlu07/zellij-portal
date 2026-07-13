@@ -24,9 +24,10 @@
 //!     }],
 //!     selected_index: 0,
 //!     header: HeaderInfo { title: "Zessionizer".to_string() },
-//!     footer: FooterInfo { keybindings: "q: quit".to_string() },
+//!     footer: FooterInfo { mode: FooterMode::Normal, text: "? help".to_string() },
 //!     empty_state: None,
 //!     search_bar: None,
+//!     show_help: false,
 //! };
 //! ```
 
@@ -54,6 +55,10 @@ pub struct UIViewModel {
 
     /// Optional search bar information (when in search mode).
     pub search_bar: Option<SearchBarInfo>,
+
+    /// When set, the keybinding reference overlay replaces the whole UI
+    /// (opened with `?` in normal mode; any key closes it).
+    pub show_help: bool,
 }
 
 /// Display information for a single project or session item.
@@ -104,13 +109,47 @@ pub struct HeaderInfo {
     pub title: String,
 }
 
+/// Which editor/prompt mode the footer badge names (drives the badge color).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FooterMode {
+    /// Vim normal mode.
+    Normal,
+    /// Vim insert mode.
+    Insert,
+    /// Vim visual mode.
+    Visual,
+    /// Vim replace mode (`R`).
+    Replace,
+    /// The inline rename prompt is open (whatever the editor mode).
+    Rename,
+}
+
+impl FooterMode {
+    /// Badge label, without padding.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Insert => "INSERT",
+            Self::Visual => "VISUAL",
+            Self::Replace => "REPLACE",
+            Self::Rename => "RENAME",
+        }
+    }
+}
+
 /// Footer display information.
 ///
-/// Contains help text and keybinding hints for the bottom of the UI.
+/// A colored mode badge followed by an optional short hint (kept minimal --
+/// the full reference lives behind the `?` help overlay).
 #[derive(Debug, Clone)]
 pub struct FooterInfo {
-    /// Keybinding help text (e.g., "q: quit | /: search | n: projects").
-    pub keybindings: String,
+    /// Which mode badge to draw.
+    pub mode: FooterMode,
+
+    /// Text after the badge (e.g. "? help", or "" for badge-only modes).
+    /// Warning hints (why an action was refused) are appended here too.
+    pub text: String,
 }
 
 /// Empty state message display information.
