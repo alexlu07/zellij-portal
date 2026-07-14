@@ -7,10 +7,12 @@ in a nested bullet under the item.
 ## Queued
 
 - [x] UI and help-text cleanup
-  - footer is now a colored mode badge + minimal hint (`? help` in normal, badge-only elsewhere)
-  - `?` in normal mode opens a full keybinding reference overlay; any key closes it
+  - mode badge right-aligned in the search bar (1-space gap reserved); footer is a dim
+    hint line (`? help` in all modes, rename keys / warnings when applicable)
+  - `?` in normal mode opens a list-commands reference overlay; any key closes it
   - dropped the NAME/PATH column header row; fixed 2-char marker column aligns names
-  - search prompt is `> `, box margin tightened
+  - search prompt is `> `; input scrolls horizontally to keep the cursor visible
+  - uniform 2-column edge padding around the whole UI (`ui::helpers::H_PAD`)
 - [ ] Theme colors
   - pull colors from the active Zellij theme instead of hardcoding
   - also fixes the too-dim session-list separator
