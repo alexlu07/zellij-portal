@@ -26,6 +26,10 @@
 
 use crate::ui::theme::Theme;
 
+/// Horizontal padding between the pane edges and every UI component (header,
+/// borders, search box, rows, footer), in columns per side.
+pub const H_PAD: usize = 2;
+
 /// Positions the cursor at a specific row and column.
 ///
 /// Uses ANSI escape sequence `\u{1b}[{row};{col}H` to move the cursor.

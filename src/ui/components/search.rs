@@ -4,12 +4,12 @@
 //! prompt, the query text with the vim cursor, and the colored mode badge
 //! right-aligned inside the box.
 
-use crate::ui::helpers::position_cursor;
+use crate::ui::helpers::{position_cursor, H_PAD};
 use crate::ui::theme::Theme;
 use crate::ui::viewmodel::{ModeBadge, SearchBarInfo};
 
 /// Horizontal margin for the search box (spaces on left and right).
-const SEARCH_BOX_MARGIN: usize = 1;
+const SEARCH_BOX_MARGIN: usize = H_PAD;
 
 /// Renders the search input box at the specified row.
 ///
@@ -23,16 +23,16 @@ const SEARCH_BOX_MARGIN: usize = 1;
 /// ```
 ///
 /// The box width is `cols - (2 * SEARCH_BOX_MARGIN)`; the inner content width
-/// is `box_width - 2` (borders). The text area ends where the badge begins;
-/// the cursor overlay is clamped to the text area.
+/// is `box_width - 2` (borders). The text area ends where the badge begins.
+/// When the prompt + query outgrow the text area, the view scrolls
+/// horizontally so the cursor is always visible.
 ///
 /// Returns the next available row position (row + 3).
 pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols: usize) -> usize {
     let box_width = cols.saturating_sub(SEARCH_BOX_MARGIN * 2);
     let inner_width = box_width.saturating_sub(2);
 
-    position_cursor(row, 1);
-    print!("{}", " ".repeat(SEARCH_BOX_MARGIN));
+    position_cursor(row, SEARCH_BOX_MARGIN + 1);
     print!("{}", Theme::fg(&theme.colors.search_bar_border));
     print!("┌{}┐", "─".repeat(inner_width));
     print!("{}", Theme::reset());
@@ -42,12 +42,15 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     let badge_width = badge.chars().count();
     let text_area = inner_width.saturating_sub(badge_width);
 
+    // Scroll the text window so the cursor cell stays visible (the prompt
+    // scrolls off with the text, like any single-line input).
     let search_text = format!("{}{}", search.prefix, search.query);
-    let text_len = search_text.chars().count().min(text_area);
-    let shown: String = search_text.chars().take(text_area).collect();
+    let cursor_cell = search.prefix.chars().count() + search.cursor;
+    let offset = cursor_cell.saturating_sub(text_area.saturating_sub(1));
+    let shown: String = search_text.chars().skip(offset).take(text_area).collect();
+    let text_len = shown.chars().count();
 
-    position_cursor(row + 1, 1);
-    print!("{}", " ".repeat(SEARCH_BOX_MARGIN));
+    position_cursor(row + 1, SEARCH_BOX_MARGIN + 1);
     print!("{}", Theme::fg(&theme.colors.search_bar_border));
     print!("│");
     print!("{}", Theme::fg(&theme.colors.text_normal));
@@ -62,10 +65,9 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     print!("│");
     print!("{}", Theme::reset());
 
-    render_cursor(row + 1, search, text_area);
+    render_cursor(row + 1, search, text_area, offset);
 
-    position_cursor(row + 2, 1);
-    print!("{}", " ".repeat(SEARCH_BOX_MARGIN));
+    position_cursor(row + 2, SEARCH_BOX_MARGIN + 1);
     print!("{}", Theme::fg(&theme.colors.search_bar_border));
     print!("└{}┘", "─".repeat(inner_width));
     print!("{}", Theme::reset());
@@ -90,9 +92,10 @@ fn badge_bg(mode: ModeBadge, theme: &Theme) -> &str {
 /// In visual mode the whole selected span is reverse-highlighted. Otherwise a
 /// single cursor cell is drawn: a reverse-video block in normal/replace mode,
 /// or a thin vertical bar (`▏`) for the insert-mode caret. `text_area` is the
-/// width available for text (the badge occupies the rest); overlays past it
-/// are skipped rather than drawn over the badge.
-fn render_cursor(row: usize, search: &SearchBarInfo, text_area: usize) {
+/// width available for text (the badge occupies the rest) and `offset` is the
+/// horizontal scroll of the text window; overlays outside the visible window
+/// are skipped rather than drawn over the badge or borders.
+fn render_cursor(row: usize, search: &SearchBarInfo, text_area: usize, offset: usize) {
     // First content column inside the box: MARGIN spaces, then the "│" border.
     let content_start = SEARCH_BOX_MARGIN + 2; // 1-indexed column of the first inner cell
     let prefix_len = search.prefix.chars().count();
@@ -100,21 +103,24 @@ fn render_cursor(row: usize, search: &SearchBarInfo, text_area: usize) {
     if let Some((start, end)) = search.selection {
         for idx in start..=end {
             let cell = prefix_len + idx;
-            if cell >= text_area {
+            if cell < offset {
+                continue;
+            }
+            if cell - offset >= text_area {
                 break;
             }
             let ch = search.query.chars().nth(idx).unwrap_or(' ');
-            position_cursor(row, content_start + cell);
+            position_cursor(row, content_start + (cell - offset));
             print!("\u{1b}[7m{ch}\u{1b}[0m");
         }
         return;
     }
 
     let cell = prefix_len + search.cursor;
-    if cell >= text_area {
-        return; // cursor scrolled past the visible text area; skip overlay
+    if cell < offset || cell - offset >= text_area {
+        return; // outside the visible window; skip overlay
     }
-    position_cursor(row, content_start + cell);
+    position_cursor(row, content_start + (cell - offset));
 
     if search.block_cursor {
         let ch = search.query.chars().nth(search.cursor).unwrap_or(' ');

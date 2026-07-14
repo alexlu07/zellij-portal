@@ -4,7 +4,7 @@
 //! column header line -- the split is self-evident). It supports selection
 //! highlighting and fuzzy match highlighting.
 
-use crate::ui::helpers::{self, position_cursor};
+use crate::ui::helpers::{self, position_cursor, H_PAD};
 use crate::ui::theme::Theme;
 use crate::ui::viewmodel::DisplayItem;
 
@@ -29,9 +29,9 @@ pub fn render_table_rows(row: usize, items: &[DisplayItem], theme: &Theme, cols:
         if item.gap_before {
             // Horizontal rule between the pinned current session and the
             // results below it, in the theme's border color.
-            position_cursor(current_row, 1);
+            position_cursor(current_row, H_PAD + 1);
             print!("{}", Theme::fg(&theme.colors.border));
-            print!("{}", "─".repeat(cols));
+            print!("{}", "─".repeat(cols.saturating_sub(2 * H_PAD)));
             print!("{}", Theme::reset());
             current_row += 1;
         }
@@ -77,7 +77,8 @@ pub fn render_table_rows(row: usize, items: &[DisplayItem], theme: &Theme, cols:
 /// The row is padded to fill the entire terminal width to ensure consistent
 /// selection background rendering.
 fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) -> usize {
-    position_cursor(row, 1);
+    let width = cols.saturating_sub(2 * H_PAD);
+    position_cursor(row, H_PAD + 1);
 
     if item.is_selected {
         print!("{}", Theme::fg(&theme.colors.selection_fg));
@@ -131,7 +132,7 @@ fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) 
     let path_len = item.path.len();
 
     let line_len = 37 + path_len;
-    let padding = cols.saturating_sub(line_len);
+    let padding = width.saturating_sub(line_len);
     print!("{}", " ".repeat(padding));
 
     print!("{}", Theme::reset());

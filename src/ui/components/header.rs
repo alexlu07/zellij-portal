@@ -3,7 +3,7 @@
 //! This module renders the plugin title bar with centered text, theme-aware
 //! colors, and optional background styling.
 
-use crate::ui::helpers::position_cursor;
+use crate::ui::helpers::{position_cursor, H_PAD};
 use crate::ui::theme::Theme;
 use crate::ui::viewmodel::HeaderInfo;
 
@@ -45,10 +45,11 @@ use crate::ui::viewmodel::HeaderInfo;
 /// // Output: "                                  Zessionizer                                  "
 /// ```
 pub fn render_header(row: usize, header: &HeaderInfo, theme: &Theme, cols: usize) -> usize {
+    let width = cols.saturating_sub(2 * H_PAD);
     let title_len = header.title.len();
-    let padding = (cols.saturating_sub(title_len)) / 2;
+    let padding = (width.saturating_sub(title_len)) / 2;
 
-    position_cursor(row, 1);
+    position_cursor(row, H_PAD + 1);
     print!("{}", Theme::bold());
     print!("{}", Theme::fg(&theme.colors.header_fg));
     if let Some(bg) = &theme.colors.header_bg {
@@ -57,7 +58,7 @@ pub fn render_header(row: usize, header: &HeaderInfo, theme: &Theme, cols: usize
 
     print!("{}", " ".repeat(padding));
     print!("{}", header.title);
-    print!("{}", " ".repeat(cols.saturating_sub(padding + title_len)));
+    print!("{}", " ".repeat(width.saturating_sub(padding + title_len)));
 
     print!("{}", Theme::reset());
     row + 1

@@ -29,7 +29,7 @@ mod table;
 pub use empty::render_empty_state;
 pub use help::render_help_overlay;
 
-use crate::ui::helpers::position_cursor;
+use crate::ui::helpers::{position_cursor, H_PAD};
 use crate::ui::theme::Theme;
 use crate::ui::viewmodel::{SearchBarInfo, UIViewModel};
 
@@ -52,9 +52,9 @@ use table::render_table_rows;
 ///
 /// The next available row position (row + 1)
 fn render_border(row: usize, color: &str, cols: usize) -> usize {
-    position_cursor(row, 1);
+    position_cursor(row, H_PAD + 1);
     print!("{}", Theme::fg(color));
-    print!("{}", "─".repeat(cols));
+    print!("{}", "─".repeat(cols.saturating_sub(2 * H_PAD)));
     print!("{}", Theme::reset());
     row + 1
 }

@@ -798,7 +798,8 @@ impl AppState {
                 .current_session
                 .as_ref()
                 .is_some_and(|current| current == &project.name);
-        let max_path_width = cols.saturating_sub(NAME_COLUMN_WIDTH + SAFETY_MARGIN);
+        let max_path_width =
+            cols.saturating_sub(NAME_COLUMN_WIDTH + SAFETY_MARGIN + 2 * crate::ui::helpers::H_PAD);
 
         // Render the disambiguated label (real name carried separately in
         // `project.name` for identity).
