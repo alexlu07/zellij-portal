@@ -24,7 +24,7 @@
 //!     }],
 //!     selected_index: 0,
 //!     header: HeaderInfo { title: "Zessionizer".to_string() },
-//!     footer: FooterInfo { mode: FooterMode::Normal, text: "? help".to_string() },
+//!     footer: FooterInfo { text: "? help".to_string() },
 //!     empty_state: None,
 //!     search_bar: None,
 //!     show_help: false,
@@ -109,9 +109,10 @@ pub struct HeaderInfo {
     pub title: String,
 }
 
-/// Which editor/prompt mode the footer badge names (drives the badge color).
+/// Which editor/prompt mode the badge names (drives the badge color). The
+/// badge is drawn at the right end of the search bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FooterMode {
+pub enum ModeBadge {
     /// Vim normal mode.
     Normal,
     /// Vim insert mode.
@@ -124,7 +125,7 @@ pub enum FooterMode {
     Rename,
 }
 
-impl FooterMode {
+impl ModeBadge {
     /// Badge label, without padding.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -140,15 +141,12 @@ impl FooterMode {
 
 /// Footer display information.
 ///
-/// A colored mode badge followed by an optional short hint (kept minimal --
-/// the full reference lives behind the `?` help overlay).
+/// A short dim hint line (kept minimal -- the full reference lives behind the
+/// `?` help overlay; the mode badge lives in the search bar).
 #[derive(Debug, Clone)]
 pub struct FooterInfo {
-    /// Which mode badge to draw.
-    pub mode: FooterMode,
-
-    /// Text after the badge (e.g. "? help", or "" for badge-only modes).
-    /// Warning hints (why an action was refused) are appended here too.
+    /// Hint text (e.g. "? help", or the rename prompt's keys). Warning hints
+    /// (why an action was refused) are appended here too.
     pub text: String,
 }
 
@@ -170,9 +168,12 @@ pub struct EmptyState {
 /// for rendering the persistent vim search input box.
 #[derive(Debug, Clone)]
 pub struct SearchBarInfo {
-    /// Fixed label shown before the text inside the box (" Search: " normally,
+    /// Fixed label shown before the text inside the box (" > " normally,
     /// " Rename: " while an inline rename prompt is active).
     pub prefix: &'static str,
+
+    /// Mode badge drawn right-aligned inside the box.
+    pub mode: ModeBadge,
 
     /// Current search query text.
     pub query: String,

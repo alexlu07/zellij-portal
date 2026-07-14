@@ -22,6 +22,9 @@ in a nested bullet under the item.
 - [ ] Pathless session creation
   - create a session with a bare name and no cwd (picker affordance or separate prompt)
   - reuse the `/`→`:` naming rules from rename/create
+- [ ] Fix insert-mode cursor hiding the character under it
+  - the thin `▏` caret is drawn *over* the cursor cell, so the character there visually
+    disappears — looks like a deletion; caret must not replace the char it sits on
 - [ ] Faster initial session loading
   - ~1s of inaccurate data after open: startup `get_session_list()` returns partial data while
     zellij's peer cache is cold; first accurate snapshot arrives at the 1s Timer poll

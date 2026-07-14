@@ -905,33 +905,28 @@ impl AppState {
     }
 
     fn compute_footer(&self) -> crate::ui::viewmodel::FooterInfo {
-        use crate::ui::viewmodel::FooterMode;
-
-        // Minimal by design: the full reference lives behind `?`. The rename
+        // Minimal by design: the full reference lives behind `?` (pointed at
+        // from every mode; from insert that means Esc first). The rename
         // prompt is the exception -- its keys (and the `/`->`:` normalization)
         // aren't discoverable anywhere else while it's open.
-        let (mode, base) = if self.rename_prompt.is_some() {
-            (FooterMode::Rename, "Enter apply · Esc cancel · / → :")
+        let base = if self.rename_prompt.is_some() {
+            "Enter apply · Esc cancel · / → :"
         } else {
-            match self.editor.mode() {
-                EditorMode::Normal => (FooterMode::Normal, "? help"),
-                EditorMode::Insert => (FooterMode::Insert, ""),
-                EditorMode::Visual => (FooterMode::Visual, ""),
-                EditorMode::Replace => (FooterMode::Replace, ""),
-            }
+            "? help"
         };
 
         // Rejection/warning hints always surface, whatever the mode.
-        let text = match &self.hint {
-            Some(h) if base.is_empty() => format!("⚠ {h}"),
-            Some(h) => format!("{base}   ⚠ {h}"),
-            None => base.to_string(),
-        };
+        let text = self
+            .hint
+            .as_ref()
+            .map_or_else(|| base.to_string(), |h| format!("{base}   ⚠ {h}"));
 
-        crate::ui::viewmodel::FooterInfo { mode, text }
+        crate::ui::viewmodel::FooterInfo { text }
     }
 
     fn compute_search_bar(&self) -> crate::ui::viewmodel::SearchBarInfo {
+        use crate::ui::viewmodel::ModeBadge;
+
         crate::ui::viewmodel::SearchBarInfo {
             // The bar doubles as the rename input; relabel it so it's clear the
             // text is a new name, not a filter.
@@ -939,6 +934,18 @@ impl AppState {
                 " Rename: "
             } else {
                 " > "
+            },
+            // The rename prompt gets its own badge (the vim mode matters less
+            // than "you are renaming"); otherwise it tracks the editor mode.
+            mode: if self.rename_prompt.is_some() {
+                ModeBadge::Rename
+            } else {
+                match self.editor.mode() {
+                    EditorMode::Normal => ModeBadge::Normal,
+                    EditorMode::Insert => ModeBadge::Insert,
+                    EditorMode::Visual => ModeBadge::Visual,
+                    EditorMode::Replace => ModeBadge::Replace,
+                }
             },
             query: self.editor.text(),
             cursor: self.editor.cursor(),
@@ -1006,21 +1013,18 @@ mod tests {
     }
 
     #[test]
-    fn footer_is_minimal_badge_with_help_hint_only_in_normal() {
+    fn footer_hints_at_help_and_badge_tracks_editor_mode() {
         use crate::app::editor::{KeyCode, KeyPress};
-        use crate::ui::viewmodel::FooterMode;
+        use crate::ui::viewmodel::ModeBadge;
 
         let mut state = sessions_state(&[]);
-        // Launches in insert: badge only.
-        let footer = state.compute_footer();
-        assert_eq!(footer.mode, FooterMode::Insert);
-        assert_eq!(footer.text, "");
+        // Launches in insert; the help pointer shows in every mode.
+        assert_eq!(state.compute_search_bar().mode, ModeBadge::Insert);
+        assert_eq!(state.compute_footer().text, "? help");
 
-        // Normal mode points at the `?` overlay.
         state.editor.handle_key(KeyPress::key(KeyCode::Esc));
-        let footer = state.compute_footer();
-        assert_eq!(footer.mode, FooterMode::Normal);
-        assert_eq!(footer.text, "? help");
+        assert_eq!(state.compute_search_bar().mode, ModeBadge::Normal);
+        assert_eq!(state.compute_footer().text, "? help");
 
         // A warning hint surfaces regardless of mode.
         state.hint = Some("no".to_string());

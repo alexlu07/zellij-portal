@@ -1,8 +1,9 @@
 //! Keybinding reference overlay (`?`).
 //!
-//! Renders a full-screen, centered reference of every binding, replacing the
-//! normal layout while open. The footer stays minimal because this exists:
-//! any key closes the overlay and returns to the list.
+//! Renders a centered reference of the list commands, replacing the normal
+//! layout while open. Deliberately scoped to the list commands -- the search
+//! bar is a standard vim line editor and needs no cheat sheet. The footer
+//! stays minimal because this exists: any key closes the overlay.
 
 use crate::ui::helpers::position_cursor;
 use crate::ui::theme::Theme;
@@ -11,8 +12,6 @@ use crate::ui::theme::Theme;
 enum HelpLine {
     /// Vertical spacing inside the box.
     Blank,
-    /// Bold group caption ("LIST", "SEARCH BAR", ...).
-    Section(&'static str),
     /// Key(s) in a fixed-width column, then a dim description.
     Entry(&'static str, &'static str),
     /// Centered closing note.
@@ -20,17 +19,17 @@ enum HelpLine {
 }
 
 /// Width of the key column in [`HelpLine::Entry`] rows.
-const KEY_COL: usize = 14;
+const KEY_COL: usize = 10;
 
-/// Left indent of entry rows inside the box.
-const ENTRY_INDENT: usize = 4;
+/// Horizontal padding between the borders and the text, both sides.
+const HPAD: usize = 4;
 
-/// The full reference, in display order.
+/// The list commands (normal mode), in display order.
 const LINES: &[HelpLine] = &[
     HelpLine::Blank,
-    HelpLine::Section("LIST (normal mode)"),
     HelpLine::Entry("j / k", "move selection"),
     HelpLine::Entry("Enter", "switch to / create the highlighted entry"),
+    HelpLine::Entry("i", "insert mode (type to filter)"),
     HelpLine::Entry("n", "new session (directory picker)"),
     HelpLine::Entry("gr", "rename highlighted session"),
     HelpLine::Entry("K", "kill highlighted session"),
@@ -38,35 +37,15 @@ const LINES: &[HelpLine] = &[
     HelpLine::Entry("q", "quit"),
     HelpLine::Entry("?", "this help"),
     HelpLine::Blank,
-    HelpLine::Section("SEARCH BAR (vim editor)"),
-    HelpLine::Entry("i a I A", "enter insert mode"),
-    HelpLine::Entry("v V / R", "visual / replace mode"),
-    HelpLine::Entry("h l 0 $", "move by char / line ends"),
-    HelpLine::Entry("w W e E b B", "move by word"),
-    HelpLine::Entry("f F t T", "find / till character"),
-    HelpLine::Entry("d c y", "operator + motion (dd cc yy = line)"),
-    HelpLine::Entry("x D C r", "delete char / to end / change / replace"),
-    HelpLine::Entry("p P", "paste after / before"),
-    HelpLine::Entry("u Ctrl-r", "undo / redo"),
-    HelpLine::Blank,
-    HelpLine::Section("INSERT"),
-    HelpLine::Entry("(type)", "filter the list"),
-    HelpLine::Entry("Enter", "switch to / create the highlighted entry"),
-    HelpLine::Entry("Esc", "normal mode"),
-    HelpLine::Entry("Ctrl-c", "close the plugin"),
-    HelpLine::Blank,
     HelpLine::Note("any key closes this help"),
     HelpLine::Blank,
 ];
 
-/// Visible width a line needs inside the box (excluding borders).
+/// Visible width a line needs inside the box (excluding borders and padding).
 fn line_width(line: &HelpLine) -> usize {
     match line {
         HelpLine::Blank => 0,
-        HelpLine::Section(s) => 2 + s.chars().count(),
-        HelpLine::Entry(k, d) => {
-            ENTRY_INDENT + KEY_COL.max(k.chars().count() + 1) + d.chars().count()
-        }
+        HelpLine::Entry(k, d) => KEY_COL.max(k.chars().count() + 1) + d.chars().count(),
         HelpLine::Note(n) => n.chars().count(),
     }
 }
@@ -76,12 +55,8 @@ fn line_width(line: &HelpLine) -> usize {
 /// The panel is a fixed-content bordered box; on panes smaller than the
 /// content it renders from the top-left and lets the pane clip the rest.
 pub fn render_help_overlay(theme: &Theme, rows: usize, cols: usize) {
-    let inner = LINES
-        .iter()
-        .map(line_width)
-        .max()
-        .unwrap_or(0)
-        .min(cols.saturating_sub(2));
+    let content = LINES.iter().map(line_width).max().unwrap_or(0);
+    let inner = (content + 2 * HPAD).min(cols.saturating_sub(2));
     let box_width = inner + 2;
     let left = cols.saturating_sub(box_width) / 2 + 1; // 1-indexed column
     let top = rows.saturating_sub(LINES.len() + 2) / 2 + 1; // 1-indexed row
@@ -103,22 +78,13 @@ pub fn render_help_overlay(theme: &Theme, rows: usize, cols: usize) {
 
         let used = match line {
             HelpLine::Blank => 0,
-            HelpLine::Section(s) => {
-                print!(
-                    "  {}{}{s}{}",
-                    Theme::bold(),
-                    Theme::fg(&theme.colors.header_fg),
-                    Theme::reset()
-                );
-                2 + s.chars().count()
-            }
             HelpLine::Entry(k, d) => {
                 let key_col = KEY_COL.max(k.chars().count() + 1);
-                print!("{}", " ".repeat(ENTRY_INDENT));
+                print!("{}", " ".repeat(HPAD));
                 print!("{}{k}", Theme::fg(&theme.colors.active_session_fg));
                 print!("{}", " ".repeat(key_col - k.chars().count()));
                 print!("{}{d}{}", Theme::fg(&theme.colors.text_dim), Theme::reset());
-                ENTRY_INDENT + key_col + d.chars().count()
+                HPAD + key_col + d.chars().count()
             }
             HelpLine::Note(n) => {
                 let pad = inner.saturating_sub(n.chars().count()) / 2;

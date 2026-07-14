@@ -376,7 +376,7 @@ fn strip_ansi(s: &str) -> String {
 
 /// Extracts the name column of the plugin's session/picker list from a plain
 /// capture: every row between the search box's bottom border (`└...┘`) and
-/// the footer mode badge, with the `* `/`~ ` markers stripped.
+/// the footer hint line, with the `* `/`~ ` markers stripped.
 fn row_names(capture: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut in_table = false;
@@ -388,12 +388,9 @@ fn row_names(capture: &str) -> Vec<String> {
             }
             continue;
         }
-        if inner.contains("INSERT")
-            || inner.contains("NORMAL")
-            || inner.contains("VISUAL")
-            || inner.contains("REPLACE")
-            || inner.contains("RENAME")
-        {
+        // Footer hint line ends the table ("? help" normally, the rename
+        // prompt's keys while it is open).
+        if inner.contains("? help") || inner.contains("Enter apply") {
             break;
         }
         if inner.is_empty() || inner.chars().all(|c| c == '─') {
