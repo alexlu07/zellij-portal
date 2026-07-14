@@ -170,6 +170,10 @@ A string value holding a full `themes { name { ... } }` document also works
 live in the config rather than a file path: the plugin sandbox cannot read
 arbitrary host files.
 
+**See [THEMING.md](THEMING.md)** for the full mapping of which theme slot
+colors which part of the UI, an annotated diagram, and complete override
+examples in both formats.
+
 ## Usage
 
 ### Opening the Plugin
