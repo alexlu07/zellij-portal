@@ -223,11 +223,22 @@ pub struct Config {
     /// Inline theme override in Zellij's native theme format.
     ///
     /// Colors normally follow the live Zellij theme (delivered via
-    /// `ModeUpdate`). Setting this pins them to a theme defined here instead:
-    /// a KDL `themes { ... }` document exactly as it would appear in Zellij's
-    /// own config, parsed with Zellij's parser (both the styled and the
-    /// legacy palette formats work). It must be inline because the plugin
-    /// sandbox cannot read arbitrary host files.
+    /// `ModeUpdate`). Setting this pins them to a theme defined here instead,
+    /// written exactly as a theme body would appear in Zellij's own config
+    /// (both the styled and the legacy palette formats work, parsed with
+    /// Zellij's parser). The natural form is a nested config block:
+    ///
+    /// ```kdl
+    /// theme_override {
+    ///     text_unselected { base "#cdd6f4"; ... }
+    /// }
+    /// ```
+    ///
+    /// (Zellij stringifies the block's contents before handing it to the
+    /// plugin.) A string holding a full `themes { name { ... } }` document
+    /// also works, with [`theme_name`](Self::theme_name) picking a theme.
+    /// It must live in the config because the plugin sandbox cannot read
+    /// arbitrary host files.
     pub theme_override: Option<String>,
 
     /// Which theme to pick when [`theme_override`](Self::theme_override)
@@ -414,15 +425,28 @@ pub fn initialize(config: &Config) -> AppState {
 /// Resolves [`Config::theme_override`] into a [`Theme`], if one is set and
 /// parses.
 ///
-/// The override is a KDL `themes { ... }` document in Zellij's native theme
-/// format, parsed with Zellij's own parser. When it defines several themes,
-/// [`Config::theme_name`] picks one. Any problem (parse error, missing name,
-/// ambiguity) logs and returns `None` so the caller falls back to the live
-/// Zellij theme.
+/// The override is Zellij-native theme KDL, parsed with Zellij's own parser.
+/// Two shapes are accepted:
+///
+/// - **A nested config block** (the natural form) -- Zellij stringifies a
+///   config entry's children, so `theme_override { text_unselected { ... } }`
+///   arrives as the bare theme *body*; it is wrapped in a `themes` document
+///   here before parsing.
+/// - **A full `themes { name { ... } }` document as a string** -- useful when
+///   defining several themes and picking one via [`Config::theme_name`].
+///
+/// Any problem (parse error, missing name, ambiguity) logs and returns `None`
+/// so the caller falls back to the live Zellij theme.
 #[must_use]
 pub fn override_theme(config: &Config) -> Option<Theme> {
     let kdl = config.theme_override.as_ref()?;
-    let themes = match zellij_utils::input::theme::Themes::from_string(kdl, false) {
+    let parsed = zellij_utils::input::theme::Themes::from_string(kdl, false).or_else(|doc_err| {
+        // Newlines matter: KDL requires a node terminator after a child
+        // block, so the braces cannot share a line with the body's last `}`.
+        let wrapped = format!("themes {{\noverride {{\n{kdl}\n}}\n}}");
+        zellij_utils::input::theme::Themes::from_string(&wrapped, false).map_err(|_| doc_err)
+    });
+    let themes = match parsed {
         Ok(themes) => themes,
         Err(e) => {
             tracing::debug!(error = %e, "failed to parse theme_override; following the zellij theme");
@@ -491,6 +515,43 @@ mod config_tests {
         // Garbage doesn't panic, just falls back.
         assert!(override_theme(&config(&[("theme_override", "not kdl {{{")])).is_none());
         assert!(override_theme(&Config::default()).is_none());
+    }
+
+    #[test]
+    fn theme_override_accepts_nested_block_body() {
+        use zellij_tile::prelude::PaletteColor;
+
+        // A nested `theme_override { ... }` config block reaches the plugin
+        // as the stringified block *body*, without a `themes` wrapper -- in
+        // either theme format.
+        let styled_body = r##"text_unselected {
+            base "#010203"
+            background "#040506"
+            emphasis_0 "#070809"
+            emphasis_1 "#0a0b0c"
+            emphasis_2 "#0d0e0f"
+            emphasis_3 "#101112"
+        }"##;
+        let theme = override_theme(&config(&[("theme_override", styled_body)]))
+            .expect("styled body should resolve");
+        assert_eq!(theme.colors.text_normal, PaletteColor::Rgb((1, 2, 3)));
+
+        let palette_body = r##"fg "#010203"
+            bg "#040506"
+            red "#070809"
+            green "#0a0b0c"
+            yellow "#0d0e0f"
+            blue "#101112"
+            magenta "#131415"
+            orange "#161718"
+            cyan "#191a1b"
+            black "#1c1d1e"
+            white "#1f2021""##;
+        let theme = override_theme(&config(&[("theme_override", palette_body)]))
+            .expect("palette body should resolve");
+        // Zellij's own palette->styling conversion feeds `white` (not `fg`)
+        // into the text base slot.
+        assert_eq!(theme.colors.text_normal, PaletteColor::Rgb((31, 32, 33)));
     }
 
     #[test]
