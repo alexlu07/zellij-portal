@@ -282,6 +282,26 @@ pub struct Config {
     /// leaving the floating-pane toggle "on" in a session you return to later.
     /// Default: `false`.
     pub hide_floating_panes: bool,
+
+    /// Editor mode the search bar starts in when the plugin opens.
+    ///
+    /// `insert` (the default) drops straight into typing, telescope-style;
+    /// `normal` starts with `j`/`k` list navigation ready. Applies only to
+    /// plugin launch -- entering the picker via `n` always starts in insert.
+    /// Unrecognized values fall back to insert.
+    pub start_mode: StartMode,
+}
+
+/// Which editor mode the search bar starts in at plugin launch.
+///
+/// See [`Config::start_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartMode {
+    /// Start typing immediately (telescope-style). The default.
+    #[default]
+    Insert,
+    /// Start in normal mode, ready for `j`/`k` navigation.
+    Normal,
 }
 
 impl Default for Config {
@@ -296,6 +316,7 @@ impl Default for Config {
             lazy_rename: true,
             rename_duplicates: false,
             hide_floating_panes: false,
+            start_mode: StartMode::default(),
         }
     }
 }
@@ -379,6 +400,18 @@ impl Config {
             hide_floating_panes: config
                 .get("hide_floating_panes")
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("true")),
+            start_mode: config
+                .get("start_mode")
+                .map_or_else(StartMode::default, |s| {
+                    match s.trim().to_ascii_lowercase().as_str() {
+                        "normal" => StartMode::Normal,
+                        "insert" => StartMode::Insert,
+                        other => {
+                            tracing::debug!(value = other, "unrecognized start_mode; using insert");
+                            StartMode::Insert
+                        }
+                    }
+                }),
         }
     }
 }
@@ -425,6 +458,9 @@ pub fn initialize(config: &Config) -> AppState {
     let mut state = AppState::new(vec![], Theme::default());
     state.lazy_rename = config.lazy_rename;
     state.rename_duplicates = config.rename_duplicates;
+    if config.start_mode == StartMode::Normal {
+        state.editor.reset_normal();
+    }
     state
 }
 
@@ -581,5 +617,40 @@ mod config_tests {
     fn layout_empty_string_is_none() {
         let cfg = config(&[("layout", "   ")]);
         assert_eq!(cfg.layout, None);
+    }
+
+    #[test]
+    fn start_mode_defaults_to_insert_and_parses_case_insensitively() {
+        assert_eq!(config(&[]).start_mode, StartMode::Insert);
+        assert_eq!(
+            config(&[("start_mode", "insert")]).start_mode,
+            StartMode::Insert
+        );
+        assert_eq!(
+            config(&[("start_mode", "normal")]).start_mode,
+            StartMode::Normal
+        );
+        assert_eq!(
+            config(&[("start_mode", " NORMAL ")]).start_mode,
+            StartMode::Normal
+        );
+        assert_eq!(
+            config(&[("start_mode", "bogus")]).start_mode,
+            StartMode::Insert
+        );
+    }
+
+    #[test]
+    fn initialize_applies_start_mode_to_the_editor() {
+        use crate::app::EditorMode;
+
+        let insert_state = initialize(&Config::default());
+        assert_eq!(insert_state.editor.mode(), EditorMode::Insert);
+
+        let normal_state = initialize(&Config {
+            start_mode: StartMode::Normal,
+            ..Default::default()
+        });
+        assert_eq!(normal_state.editor.mode(), EditorMode::Normal);
     }
 }

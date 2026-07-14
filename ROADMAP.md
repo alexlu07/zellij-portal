@@ -26,8 +26,10 @@ in a nested bullet under the item.
   - `layout` config option overrides it: a layout name (builtin or layout-dir) or a KDL
     file path, resolved server-side with `zellij --layout` semantics
   - removed: per-project `.zessionizer.kdl` and the bundled single-pane fallback layout
-- [ ] Start-mode config
-  - config option: open the plugin in normal vs insert mode
+- [x] Start-mode config
+  - `start_mode "insert"` (default) / `"normal"` sets the editor mode at plugin launch
+  - launch only: entering the picker via `n` still starts in insert; invalid values
+    fall back to insert
 - [ ] Pathless session creation
   - create a session with a bare name and no cwd (picker affordance or separate prompt)
   - reuse the `/`→`:` naming rules from rename/create

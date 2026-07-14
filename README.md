@@ -136,6 +136,7 @@ keybinds {
 | `layout`       | String | -                     | Layout for sessions the plugin creates: a Zellij layout name (builtin like `"compact"`, or a `.kdl` in your layout dir) or a path to a KDL file. Unset = your Zellij `default_layout`, exactly like a plain `zellij` launch |
 | `theme_override` | KDL block | -                 | Theme body in Zellij's native theme format, pinning the plugin's colors (see below) |
 | `theme`        | String | -                     | Which theme to use when `theme_override` is a string defining several themes |
+| `start_mode`   | String | `"insert"`            | Editor mode the search bar starts in at launch: `"insert"` (type to filter immediately) or `"normal"` (`j`/`k` navigation ready) |
 | `trace_level`  | String | -                     | Tracing level: trace, debug, info, warn, error |
 
 ### Theming

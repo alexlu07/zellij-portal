@@ -813,3 +813,30 @@ fn plugin_layout_config_overrides_default() {
         "created session used the zellij default layout instead of the plugin's:\n{cap}"
     );
 }
+
+/// `start_mode "normal"` opens the plugin with the editor in normal mode
+/// (NORMAL badge in the search bar) instead of the default insert, and typed
+/// letters act as commands rather than query text.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn start_mode_normal_opens_in_normal_mode() {
+    let w = World::with_config("startmode", "", r#"start_mode "normal""#);
+    w.spawn("w1", "alpha");
+
+    w.open_plugin("w1");
+    let cap = w.wait_until("w1", "NORMAL badge in the search bar", |c| {
+        c.contains("NORMAL")
+    });
+    assert!(
+        !cap.contains("INSERT"),
+        "expected normal-mode launch, but the INSERT badge is showing:\n{cap}"
+    );
+
+    // In normal mode `j` navigates; it must not land in the query text.
+    w.key("w1", "j");
+    let cap = w.capture("w1");
+    assert!(
+        !cap.contains("> j"),
+        "`j` was inserted into the query -- plugin opened in insert mode:\n{cap}"
+    );
+}
