@@ -250,12 +250,18 @@ pub struct Config {
     /// Options: `trace`, `debug`, `info`, `warn`, `error`. Default: `"info"`
     pub trace_level: Option<String>,
 
-    /// Default layout (KDL file path) used when a project has no
-    /// `.zessionizer.kdl` of its own.
+    /// Layout applied to sessions the plugin creates.
     ///
-    /// Resolved at session-open time via [`infrastructure::layout::resolve_for`].
-    /// If unset, an embedded built-in layout (single pane) is used.
-    pub default_project_layout: Option<String>,
+    /// Either a Zellij layout name -- builtin (`"default"`, `"compact"`, ...)
+    /// or a `.kdl` in the user's layout dir -- or a path to a KDL file
+    /// (anything containing `/` or ending in `.kdl`; `~` is expanded).
+    /// Resolution happens in the Zellij server with the same semantics as
+    /// `zellij --layout`.
+    ///
+    /// If unset, no layout is sent and the server applies the user's own
+    /// configured `default_layout` -- i.e. new sessions look exactly like a
+    /// plain `zellij` launch.
+    pub layout: Option<String>,
 
     /// Master switch for the lazy-rename hack: whether zessionizer is allowed to
     /// rename sessions on open at all (via Zellij's current-session-only
@@ -286,7 +292,7 @@ impl Default for Config {
             theme_override: None,
             theme_name: None,
             trace_level: None,
-            default_project_layout: None,
+            layout: None,
             lazy_rename: true,
             rename_duplicates: false,
             hide_floating_panes: false,
@@ -358,8 +364,8 @@ impl Config {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             trace_level: config.get("trace_level").cloned(),
-            default_project_layout: config
-                .get("default_project_layout")
+            layout: config
+                .get("layout")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             // Master switch defaults ON: unset means the lazy-rename hack is
@@ -555,28 +561,25 @@ mod config_tests {
     }
 
     #[test]
-    fn default_project_layout_is_none_when_unset() {
-        assert_eq!(config(&[]).default_project_layout, None);
+    fn layout_is_none_when_unset() {
+        assert_eq!(config(&[]).layout, None);
     }
 
     #[test]
-    fn default_project_layout_is_parsed_when_set() {
-        let cfg = config(&[("default_project_layout", "~/.config/zellij/team.kdl")]);
-        assert_eq!(
-            cfg.default_project_layout.as_deref(),
-            Some("~/.config/zellij/team.kdl"),
-        );
+    fn layout_is_parsed_when_set() {
+        let cfg = config(&[("layout", "~/.config/zellij/team.kdl")]);
+        assert_eq!(cfg.layout.as_deref(), Some("~/.config/zellij/team.kdl"),);
     }
 
     #[test]
-    fn default_project_layout_trims_whitespace() {
-        let cfg = config(&[("default_project_layout", "  ~/team.kdl  ")]);
-        assert_eq!(cfg.default_project_layout.as_deref(), Some("~/team.kdl"));
+    fn layout_trims_whitespace() {
+        let cfg = config(&[("layout", "  ~/team.kdl  ")]);
+        assert_eq!(cfg.layout.as_deref(), Some("~/team.kdl"));
     }
 
     #[test]
-    fn default_project_layout_empty_string_is_none() {
-        let cfg = config(&[("default_project_layout", "   ")]);
-        assert_eq!(cfg.default_project_layout, None);
+    fn layout_empty_string_is_none() {
+        let cfg = config(&[("layout", "   ")]);
+        assert_eq!(cfg.layout, None);
     }
 }

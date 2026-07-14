@@ -133,6 +133,7 @@ keybinds {
 | `scan_paths`   | String | `"~/Projects"`        | Comma-separated paths to scan for projects (Git repositories and `.zessionizer` marker files) |
 | `scan_depth`   | String | `"4"`                 | Maximum directory depth for scanning (1-10 recommended) |
 | `cwd`          | String | -                     | Full path of working directory for the plugin. Ex: `/Users/johndoe` |
+| `layout`       | String | -                     | Layout for sessions the plugin creates: a Zellij layout name (builtin like `"compact"`, or a `.kdl` in your layout dir) or a path to a KDL file. Unset = your Zellij `default_layout`, exactly like a plain `zellij` launch |
 | `theme_override` | KDL block | -                 | Theme body in Zellij's native theme format, pinning the plugin's colors (see below) |
 | `theme`        | String | -                     | Which theme to use when `theme_override` is a string defining several themes |
 | `trace_level`  | String | -                     | Tracing level: trace, debug, info, warn, error |

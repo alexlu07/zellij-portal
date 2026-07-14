@@ -4,7 +4,6 @@
 //! environment, particularly path handling where the host filesystem is mounted
 //! under `/host`.
 
-pub mod layout;
 pub mod paths;
 
 pub use paths::{

@@ -85,7 +85,7 @@ use zessionizer::worker::{WorkerMessage, WorkerResponse};
 use zessionizer::worker::ZessionizerWorker;
 use zessionizer::{
     handle_event,
-    infrastructure::{expand_to_host_path, from_host_path, layout, layout::BUILTIN_LAYOUT},
+    infrastructure::{expand_to_host_path, from_host_path},
     Action, Config, Event, KeyCode, KeyPress,
 };
 
@@ -123,10 +123,11 @@ struct State {
     /// Configured scan depth (for `find` command).
     scan_depth: u32,
 
-    /// Optional path (user-visible form) to a default KDL layout used when a
-    /// project doesn't ship its own `.zessionizer.kdl`. Sourced from
-    /// `Config::default_project_layout`.
-    default_project_layout: Option<String>,
+    /// Layout for sessions the plugin creates: a Zellij layout name (builtin
+    /// or from the user's layout dir) or a path to a KDL file. `None` means
+    /// no layout is sent, so the Zellij server applies the user's configured
+    /// `default_layout`. Sourced from `Config::layout`.
+    layout: Option<String>,
 
     /// The host's home directory, used to expand `~/`-prefixed paths into
     /// absolute host paths before they're handed to host-side commands and
@@ -160,7 +161,7 @@ impl Default for State {
             worker_name: "zessionizer".to_string(),
             scan_paths: Vec::new(),
             scan_depth: 4,
-            default_project_layout: None,
+            layout: None,
             host_home: PathBuf::from("/"),
             hide_floating_panes: false,
             theme_overridden: false,
@@ -236,8 +237,7 @@ impl ZellijPlugin for State {
 
         self.scan_paths.clone_from(&config.scan_paths);
         self.scan_depth = config.scan_depth;
-        self.default_project_layout
-            .clone_from(&config.default_project_layout);
+        self.layout.clone_from(&config.layout);
         self.hide_floating_panes = config.hide_floating_panes;
 
         // `HOME` is inherited from the zellij server's env by the WASI
@@ -738,12 +738,11 @@ impl State {
             | Action::CreateSession { ref name, ref path } => {
                 let lossy = path.to_string_lossy();
                 let host_path = expand_to_host_path(&lossy, &self.host_home);
-                let resolved = layout::resolve_for(&lossy, self.default_project_layout.as_deref());
                 tracing::debug!(
                     session = %name,
                     stored_path = ?path,
                     host_path = ?host_path,
-                    layout = ?resolved,
+                    layout = ?self.layout,
                     "opening session"
                 );
 
@@ -764,8 +763,18 @@ impl State {
                     }
                 }
 
-                let layout_info = resolve_layout_info(resolved.as_deref(), &self.host_home);
-                switch_session_with_layout(Some(name), layout_info, Some(host_path));
+                // Without a configured layout, send none: the Zellij server
+                // then applies the user's own `default_layout` to a new
+                // session. (Either way, an already-running session just gets
+                // switched into, keeping its tabs.)
+                match self.layout.as_deref() {
+                    Some(layout) => switch_session_with_layout(
+                        Some(name),
+                        layout_info_for(layout, &self.host_home),
+                        Some(host_path),
+                    ),
+                    None => switch_session_with_cwd(Some(name), Some(host_path)),
+                }
                 // Close (not hide) so reopening in any session starts fresh.
                 close_self();
             }
@@ -794,23 +803,24 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Maps an optional layout file path (in user-visible `~/...` form) to
-/// Zellij's `LayoutInfo`, expanding to an absolute host path before handing
-/// it to Zellij.
+/// Maps the configured `layout` value to Zellij's `LayoutInfo`.
 ///
-/// `None` resolves to the embedded built-in layout via `LayoutInfo::Stringified`,
-/// avoiding any temp-file management.
-fn resolve_layout_info(
-    layout: Option<&std::path::Path>,
-    host_home: &std::path::Path,
-) -> LayoutInfo {
-    layout.map_or_else(
-        || LayoutInfo::Stringified(BUILTIN_LAYOUT.to_string()),
-        |path| {
-            let lossy = path.to_string_lossy();
-            let host_path = expand_to_host_path(&lossy, host_home);
-            let metadata = LayoutMetadata::from(&host_path);
-            LayoutInfo::File(host_path.to_string_lossy().into_owned(), metadata)
-        },
-    )
+/// Values that look like paths (contain `/` or end in `.kdl`) are expanded to
+/// absolute host form (`~` included). Bare names pass through unchanged. Both
+/// go as `LayoutInfo::File`, which the Zellij **server** (full filesystem
+/// access -- the plugin sandbox is irrelevant here) resolves with the same
+/// semantics as `zellij --layout`: paths load directly, names check the
+/// user's layout dir and then Zellij's builtin assets.
+fn layout_info_for(layout: &str, host_home: &std::path::Path) -> LayoutInfo {
+    let is_path = layout.contains('/')
+        || std::path::Path::new(layout)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("kdl"));
+    if is_path {
+        let host_path = expand_to_host_path(layout, host_home);
+        let metadata = LayoutMetadata::from(&host_path);
+        LayoutInfo::File(host_path.to_string_lossy().into_owned(), metadata)
+    } else {
+        LayoutInfo::File(layout.to_string(), LayoutMetadata::default())
+    }
 }

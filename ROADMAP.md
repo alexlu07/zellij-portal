@@ -20,9 +20,12 @@ in a nested bullet under the item.
     theme in Zellij's native format (parsed by Zellij's own parser; inline because
     the plugin sandbox can't read arbitrary files)
   - separator got its own accent slot (`frame_selected`) — no longer dim
-- [ ] Zellij layout support
-  - new sessions default to the layout set in the user's zellij config.kdl (incl. builtin layouts)
-  - plus a way to specify a custom layout
+- [x] Zellij layout support
+  - by default the plugin sends no layout, so new sessions get the user's own
+    `default_layout` from config.kdl (incl. builtin layouts) — like a plain `zellij` launch
+  - `layout` config option overrides it: a layout name (builtin or layout-dir) or a KDL
+    file path, resolved server-side with `zellij --layout` semantics
+  - removed: per-project `.zessionizer.kdl` and the bundled single-pane fallback layout
 - [ ] Start-mode config
   - config option: open the plugin in normal vs insert mode
 - [ ] Pathless session creation

@@ -54,6 +54,13 @@ struct World {
 
 impl World {
     fn new(name: &str) -> Self {
+        Self::with_config(name, "", "")
+    }
+
+    /// Like [`World::new`], with extra KDL spliced into the zellij config:
+    /// `config_extra` at the top level (e.g. `default_layout "x"`) and
+    /// `plugin_extra` inside the plugin's configuration block.
+    fn with_config(name: &str, config_extra: &str, plugin_extra: &str) -> Self {
         let wasm = wasm_path();
         assert!(
             wasm.exists(),
@@ -96,6 +103,7 @@ pane_frames false
 simplified_ui true
 show_startup_tips false
 show_release_notes false
+{config_extra}
 keybinds {{
     shared {{
         bind "Alt s" {{
@@ -106,6 +114,7 @@ keybinds {{
                 scan_depth "3"
                 lazy_rename "true"
                 rename_duplicates "true"
+                {plugin_extra}
             }}
         }}
     }}
@@ -307,6 +316,18 @@ keybinds {{
         });
         self.key(window, "Enter");
         self.wait_attached(window, expect_session);
+    }
+
+    /// Writes a layout named `name` into the world's zellij layout dir whose
+    /// single pane prints `marker` and then execs an interactive shell, so a
+    /// session created with it is visibly tagged (and still scriptable).
+    fn write_marker_layout(&self, name: &str, marker: &str) {
+        let layouts = self.config_dir.join("layouts");
+        std::fs::create_dir_all(&layouts).unwrap();
+        let kdl = format!(
+            "layout {{\n    pane command=\"sh\" {{\n        args \"-c\" \"echo {marker}; exec /bin/zsh\"\n    }}\n}}\n"
+        );
+        std::fs::write(layouts.join(format!("{name}.kdl")), kdl).unwrap();
     }
 
     /// Replaces the rename prompt's pre-filled text: Esc to normal, `cc` to
@@ -741,4 +762,54 @@ fn kill_session_from_list() {
     w.wait_until("w1", "beta row gone", |c| {
         !row_names(c).iter().any(|r| r == "beta")
     });
+}
+
+/// With no `layout` configured on the plugin, a session it creates must come
+/// up with the user's own zellij `default_layout` — exactly like a plain
+/// `zellij` launch. Pins the load-bearing assumption that sending *no*
+/// layout on a switch-to-new-session makes the server apply the config
+/// default.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn create_follows_zellij_default_layout() {
+    let w = World::with_config("deflay", r#"default_layout "marker""#, "");
+    w.write_marker_layout("marker", "ZESS_DEFAULT_LAYOUT_APPLIED");
+    w.spawn("w1", "alpha");
+
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "solo", "solo");
+
+    // Attachment to `solo` was verified by create_from_picker, so the marker
+    // seen now belongs to the new session's pane, not alpha's.
+    w.wait_until("w1", "default layout applied in created session", |c| {
+        c.contains("ZESS_DEFAULT_LAYOUT_APPLIED")
+    });
+}
+
+/// The plugin's `layout` config (here a bare layout name, resolved from the
+/// user's layout dir by the zellij server) wins over the user's
+/// `default_layout` for sessions the plugin creates.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn plugin_layout_config_overrides_default() {
+    let w = World::with_config(
+        "pluglay",
+        r#"default_layout "marker""#,
+        r#"layout "plugmarker""#,
+    );
+    w.write_marker_layout("marker", "ZESS_DEFAULT_LAYOUT_APPLIED");
+    w.write_marker_layout("plugmarker", "ZESS_PLUGIN_LAYOUT_APPLIED");
+    w.spawn("w1", "alpha");
+
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "solo", "solo");
+
+    w.wait_until("w1", "plugin layout applied in created session", |c| {
+        c.contains("ZESS_PLUGIN_LAYOUT_APPLIED")
+    });
+    let cap = w.capture("w1");
+    assert!(
+        !cap.contains("ZESS_DEFAULT_LAYOUT_APPLIED"),
+        "created session used the zellij default layout instead of the plugin's:\n{cap}"
+    );
 }
