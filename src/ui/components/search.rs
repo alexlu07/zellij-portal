@@ -37,10 +37,12 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     print!("┌{}┐", "─".repeat(inner_width));
     print!("{}", Theme::reset());
 
-    // Query line: prompt + text, padded up to the badge, then the badge.
+    // Query line: prompt + text, padded up to the badge, then the badge. One
+    // column is reserved as a gap so a full-width query never touches the
+    // badge.
     let badge = format!(" {} ", search.mode.label());
     let badge_width = badge.chars().count();
-    let text_area = inner_width.saturating_sub(badge_width);
+    let text_area = inner_width.saturating_sub(badge_width + 1);
 
     // Scroll the text window so the cursor cell stays visible (the prompt
     // scrolls off with the text, like any single-line input).
@@ -56,6 +58,7 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     print!("{}", Theme::fg(&theme.colors.text_normal));
     print!("{shown}");
     print!("{}", " ".repeat(text_area.saturating_sub(text_len)));
+    print!(" ");
     print!("{}", Theme::bold());
     print!("{}", Theme::fg(&theme.colors.mode_badge_fg));
     print!("{}", Theme::bg(badge_bg(search.mode, theme)));
