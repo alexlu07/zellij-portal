@@ -68,7 +68,6 @@
 //!     plugin location="file:/path/to/zessionizer.wasm" {
 //!         scan_paths "~/Git,~/Projects"
 //!         scan_depth "4"
-//!         theme "catppuccin-mocha"
 //!         trace_level "info"
 //!     }
 //! }
@@ -205,8 +204,6 @@ use std::collections::BTreeMap;
 /// plugin location="file:/path/to/zessionizer.wasm" {
 ///     scan_paths "~/Git,~/Projects"
 ///     scan_depth "4"
-///     theme "catppuccin-mocha"
-///     theme_file "/path/to/theme.toml"
 ///     trace_level "debug"
 /// }
 /// ```
@@ -223,16 +220,19 @@ pub struct Config {
     /// Higher values scan deeper but take longer. Recommended: 3-5. Default: 4
     pub scan_depth: u32,
 
-    /// Built-in theme name to use.
+    /// Inline theme override in Zellij's native theme format.
     ///
-    /// Options: `catppuccin-mocha`, `catppuccin-latte`, `catppuccin-frappe`,
-    /// `catppuccin-macchiato`. Ignored if `theme_file` is set.
-    pub theme_name: Option<String>,
+    /// Colors normally follow the live Zellij theme (delivered via
+    /// `ModeUpdate`). Setting this pins them to a theme defined here instead:
+    /// a KDL `themes { ... }` document exactly as it would appear in Zellij's
+    /// own config, parsed with Zellij's parser (both the styled and the
+    /// legacy palette formats work). It must be inline because the plugin
+    /// sandbox cannot read arbitrary host files.
+    pub theme_override: Option<String>,
 
-    /// Path to a custom TOML theme file.
-    ///
-    /// Takes precedence over `theme_name`. See [`ui::theme`] for format.
-    pub theme_file: Option<String>,
+    /// Which theme to pick when [`theme_override`](Self::theme_override)
+    /// defines more than one. Unnecessary when it defines exactly one.
+    pub theme_name: Option<String>,
 
     /// Tracing level for OpenTelemetry spans.
     ///
@@ -272,8 +272,8 @@ impl Default for Config {
         Self {
             scan_paths: vec!["~/Projects".to_string()],
             scan_depth: 4,
+            theme_override: None,
             theme_name: None,
-            theme_file: None,
             trace_level: None,
             default_project_layout: None,
             lazy_rename: true,
@@ -298,8 +298,8 @@ impl Config {
     ///
     /// - `scan_paths`: Comma-separated string → `Vec<String>` (filters empty values)
     /// - `scan_depth`: String → `u32` (falls back to 4 on parse error)
-    /// - `theme`: String → `Option<String>`
-    /// - `theme_file`: String → `Option<String>`
+    /// - `theme_override`: KDL string → `Option<String>` (see [`Config::theme_override`])
+    /// - `theme`: String → `Option<String>` (theme name within the override)
     /// - `trace_level`: String → `Option<String>`
     ///
     /// # Example
@@ -338,8 +338,14 @@ impl Config {
         Self {
             scan_paths,
             scan_depth,
-            theme_name: config.get("theme").cloned(),
-            theme_file: config.get("theme_file").cloned(),
+            theme_override: config
+                .get("theme_override")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            theme_name: config
+                .get("theme")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             trace_level: config.get("trace_level").cloned(),
             default_project_layout: config
                 .get("default_project_layout")
@@ -397,30 +403,48 @@ impl Config {
 pub fn initialize(config: &Config) -> AppState {
     tracing::debug!("initializing zessionizer plugin");
 
-    let theme = config.theme_file.as_ref().map_or_else(
-        || {
-            config.theme_name.as_ref().map_or_else(
-                Theme::default,
-                |theme_name| {
-                    Theme::from_name(theme_name).unwrap_or_else(|| {
-                        tracing::debug!(theme_name = %theme_name, "failed to load theme, using default");
-                        Theme::default()
-                    })
-                },
-            )
-        },
-        |theme_file| {
-            Theme::from_file(theme_file.clone()).unwrap_or_else(|e| {
-                tracing::debug!(theme_file = %theme_file, error = %e, "failed to load theme from file, using default");
-                Theme::default()
-            })
-        },
-    );
-
-    let mut state = AppState::new(vec![], theme);
+    // Zellij's default theme; the runtime replaces it with the live theme on
+    // the first ModeUpdate, or with `override_theme` when one is configured.
+    let mut state = AppState::new(vec![], Theme::default());
     state.lazy_rename = config.lazy_rename;
     state.rename_duplicates = config.rename_duplicates;
     state
+}
+
+/// Resolves [`Config::theme_override`] into a [`Theme`], if one is set and
+/// parses.
+///
+/// The override is a KDL `themes { ... }` document in Zellij's native theme
+/// format, parsed with Zellij's own parser. When it defines several themes,
+/// [`Config::theme_name`] picks one. Any problem (parse error, missing name,
+/// ambiguity) logs and returns `None` so the caller falls back to the live
+/// Zellij theme.
+#[must_use]
+pub fn override_theme(config: &Config) -> Option<Theme> {
+    let kdl = config.theme_override.as_ref()?;
+    let themes = match zellij_utils::input::theme::Themes::from_string(kdl, false) {
+        Ok(themes) => themes,
+        Err(e) => {
+            tracing::debug!(error = %e, "failed to parse theme_override; following the zellij theme");
+            return None;
+        }
+    };
+    let inner = themes.inner();
+    let picked = match &config.theme_name {
+        Some(name) => {
+            let found = inner.get(name);
+            if found.is_none() {
+                tracing::debug!(theme = %name, "theme_override does not define the requested theme");
+            }
+            found
+        }
+        None if inner.len() == 1 => inner.values().next(),
+        None => {
+            tracing::debug!("theme_override defines multiple themes; set `theme` to pick one");
+            None
+        }
+    };
+    picked.map(|t| Theme::from_styling(&t.palette))
 }
 
 #[cfg(test)]
@@ -433,6 +457,40 @@ mod config_tests {
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         Config::from_zellij(&map)
+    }
+
+    #[test]
+    fn theme_override_parses_zellij_native_kdl() {
+        use zellij_tile::prelude::PaletteColor;
+
+        let kdl = r##"
+            themes {
+                pinned {
+                    text_unselected {
+                        base "#010203"
+                        background "#040506"
+                        emphasis_0 "#070809"
+                        emphasis_1 "#0a0b0c"
+                        emphasis_2 "#0d0e0f"
+                        emphasis_3 "#101112"
+                    }
+                }
+            }
+        "##;
+
+        // A single-theme override resolves without naming it.
+        let cfg = config(&[("theme_override", kdl)]);
+        let theme = override_theme(&cfg).expect("single-theme override should resolve");
+        assert_eq!(theme.colors.text_normal, PaletteColor::Rgb((1, 2, 3)));
+        assert_eq!(theme.colors.active_session_fg, PaletteColor::Rgb((7, 8, 9)));
+
+        // Naming it works too; a wrong name falls back to the live theme.
+        assert!(override_theme(&config(&[("theme_override", kdl), ("theme", "pinned")])).is_some());
+        assert!(override_theme(&config(&[("theme_override", kdl), ("theme", "nope")])).is_none());
+
+        // Garbage doesn't panic, just falls back.
+        assert!(override_theme(&config(&[("theme_override", "not kdl {{{")])).is_none());
+        assert!(override_theme(&Config::default()).is_none());
     }
 
     #[test]

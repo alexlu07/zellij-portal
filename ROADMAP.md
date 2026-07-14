@@ -13,9 +13,13 @@ in a nested bullet under the item.
   - dropped the NAME/PATH column header row; fixed 2-char marker column aligns names
   - search prompt is `> `; input scrolls horizontally to keep the cursor visible
   - uniform 2-column edge padding around the whole UI (`ui::helpers::H_PAD`)
-- [ ] Theme colors
-  - pull colors from the active Zellij theme instead of hardcoding
-  - also fixes the too-dim session-list separator
+- [x] Theme colors
+  - colors resolve live from the active Zellij theme (ModeUpdate → Styling); theme
+    switches apply without reloading the plugin
+  - TOML theme system deleted; optional `theme_override` config pins an inline KDL
+    theme in Zellij's native format (parsed by Zellij's own parser; inline because
+    the plugin sandbox can't read arbitrary files)
+  - separator got its own accent slot (`frame_selected`) — no longer dim
 - [ ] Zellij layout support
   - new sessions default to the layout set in the user's zellij config.kdl (incl. builtin layouts)
   - plus a way to specify a custom layout

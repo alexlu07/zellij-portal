@@ -51,7 +51,7 @@ use table::render_table_rows;
 /// # Returns
 ///
 /// The next available row position (row + 1)
-fn render_border(row: usize, color: &str, cols: usize) -> usize {
+fn render_border(row: usize, color: zellij_tile::prelude::PaletteColor, cols: usize) -> usize {
     position_cursor(row, H_PAD + 1);
     print!("{}", Theme::fg(color));
     print!("{}", "─".repeat(cols.saturating_sub(2 * H_PAD)));
@@ -95,13 +95,13 @@ pub fn render_search_mode(
     let mut current_row = 2; // Start at row 2 (skip blank line at row 1)
 
     current_row = render_header(current_row, &vm.header, theme, cols);
-    current_row = render_border(current_row, &theme.colors.border, cols);
+    current_row = render_border(current_row, theme.colors.border, cols);
     current_row = render_search_bar(current_row, search, theme, cols);
     let _current_row = render_table_rows(current_row, &vm.display_items, theme, cols);
 
     let footer_start = rows.saturating_sub(1);
     let border_row = footer_start.saturating_sub(1);
 
-    render_border(border_row, &theme.colors.border, cols);
+    render_border(border_row, theme.colors.border, cols);
     render_footer(footer_start, &vm.footer, theme, cols);
 }

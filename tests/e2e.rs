@@ -601,11 +601,11 @@ fn cold_open_cursor_starts_below_current() {
         })
         .expect("other row missing");
     assert!(
-        !current_line.contains("[48;2;"),
+        !current_line.contains("[48;"),
         "cursor started on the pinned current session"
     );
     assert!(
-        other_line.contains("[48;2;"),
+        other_line.contains("[48;"),
         "no selection highlight on the first result row"
     );
 
@@ -627,7 +627,7 @@ fn cold_open_cursor_starts_below_current() {
         })
         .expect("other row missing after help");
     assert!(
-        other_line.contains("[48;2;"),
+        other_line.contains("[48;"),
         "the help-dismissing key leaked into list navigation"
     );
 }

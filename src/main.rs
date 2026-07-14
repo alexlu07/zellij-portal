@@ -146,6 +146,10 @@ struct State {
     /// (default off). The lazy-rename flags live on `AppState` (set via
     /// `initialize`), since the rename decision is made in the library layer.
     hide_floating_panes: bool,
+
+    /// Whether `Config::theme_override` pinned the theme, in which case
+    /// `ModeUpdate` theme changes are ignored.
+    theme_overridden: bool,
 }
 
 impl Default for State {
@@ -159,6 +163,7 @@ impl Default for State {
             default_project_layout: None,
             host_home: PathBuf::from("/"),
             hide_floating_panes: false,
+            theme_overridden: false,
         }
     }
 }
@@ -200,6 +205,13 @@ impl ZellijPlugin for State {
         self.app = zessionizer::initialize(&config);
         tracing::debug!("app state initialized");
 
+        // A parseable `theme_override` pins the theme; otherwise it follows
+        // the live zellij theme via ModeUpdate events.
+        if let Some(theme) = zessionizer::override_theme(&config) {
+            self.app.theme = theme;
+            self.theme_overridden = true;
+        }
+
         tracing::debug!("requesting permissions");
         request_permission(&[
             PermissionType::ReadApplicationState,
@@ -211,6 +223,7 @@ impl ZellijPlugin for State {
         tracing::debug!("subscribing to events");
         subscribe(&[
             EventType::Key,
+            EventType::ModeUpdate,
             EventType::SessionUpdate,
             EventType::CustomMessage,
             EventType::RunCommandResult,
@@ -274,6 +287,16 @@ impl ZellijPlugin for State {
                 Some(event) => event,
                 None => return false,
             },
+            zellij_tile::prelude::Event::ModeUpdate(ref mode_info) => {
+                // Follow the live zellij theme unless the config pinned one.
+                if self.theme_overridden {
+                    return false;
+                }
+                let theme = zessionizer::Theme::from_styling(&mode_info.style.colors);
+                let changed = self.app.theme != theme;
+                self.app.theme = theme;
+                return changed;
+            }
             zellij_tile::prelude::Event::CustomMessage(message, payload) => {
                 match self.map_custom_message_event(&message, &payload) {
                     Some(event) => event,
@@ -442,6 +465,7 @@ impl State {
             zellij_tile::prelude::Event::CustomMessage(msg, _) => format!("CustomMessage({msg})"),
             zellij_tile::prelude::Event::RunCommandResult(..) => "RunCommandResult".to_string(),
             zellij_tile::prelude::Event::SessionUpdate(..) => "SessionUpdate".to_string(),
+            zellij_tile::prelude::Event::ModeUpdate(..) => "ModeUpdate".to_string(),
             zellij_tile::prelude::Event::Timer(..) => "Timer".to_string(),
             zellij_tile::prelude::Event::PermissionRequestResult(..) => {
                 "PermissionRequestResult".to_string()

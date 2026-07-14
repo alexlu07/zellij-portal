@@ -63,7 +63,7 @@ pub fn render_help_overlay(theme: &Theme, rows: usize, cols: usize) {
 
     let title = " Keybindings ";
     position_cursor(top, left);
-    print!("{}", Theme::fg(&theme.colors.search_bar_border));
+    print!("{}", Theme::fg(theme.colors.search_bar_border));
     print!(
         "┌{title}{}┐",
         "─".repeat(inner.saturating_sub(title.chars().count()))
@@ -73,7 +73,7 @@ pub fn render_help_overlay(theme: &Theme, rows: usize, cols: usize) {
     for (i, line) in LINES.iter().enumerate() {
         let row = top + 1 + i;
         position_cursor(row, left);
-        print!("{}", Theme::fg(&theme.colors.search_bar_border));
+        print!("{}", Theme::fg(theme.colors.search_bar_border));
         print!("│");
 
         let used = match line {
@@ -81,9 +81,14 @@ pub fn render_help_overlay(theme: &Theme, rows: usize, cols: usize) {
             HelpLine::Entry(k, d) => {
                 let key_col = KEY_COL.max(k.chars().count() + 1);
                 print!("{}", " ".repeat(HPAD));
-                print!("{}{k}", Theme::fg(&theme.colors.active_session_fg));
+                print!("{}{k}", Theme::fg(theme.colors.active_session_fg));
                 print!("{}", " ".repeat(key_col - k.chars().count()));
-                print!("{}{d}{}", Theme::fg(&theme.colors.text_dim), Theme::reset());
+                print!(
+                    "{}{}{d}{}",
+                    Theme::dim(),
+                    Theme::fg(theme.colors.text_dim),
+                    Theme::reset()
+                );
                 HPAD + key_col + d.chars().count()
             }
             HelpLine::Note(n) => {
@@ -92,7 +97,7 @@ pub fn render_help_overlay(theme: &Theme, rows: usize, cols: usize) {
                 print!(
                     "{}{}{n}{}",
                     Theme::dim(),
-                    Theme::fg(&theme.colors.text_dim),
+                    Theme::fg(theme.colors.text_dim),
                     Theme::reset()
                 );
                 pad + n.chars().count()
@@ -100,13 +105,13 @@ pub fn render_help_overlay(theme: &Theme, rows: usize, cols: usize) {
         };
 
         print!("{}", " ".repeat(inner.saturating_sub(used)));
-        print!("{}", Theme::fg(&theme.colors.search_bar_border));
+        print!("{}", Theme::fg(theme.colors.search_bar_border));
         print!("│");
         print!("{}", Theme::reset());
     }
 
     position_cursor(top + 1 + LINES.len(), left);
-    print!("{}", Theme::fg(&theme.colors.search_bar_border));
+    print!("{}", Theme::fg(theme.colors.search_bar_border));
     print!("└{}┘", "─".repeat(inner));
     print!("{}", Theme::reset());
 }

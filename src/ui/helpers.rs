@@ -112,15 +112,15 @@ pub fn render_highlighted_text(
             print!("{normal_section}");
         }
 
-        print!("{}", Theme::fg(&theme.colors.match_highlight_fg));
-        print!("{}", Theme::bg(&theme.colors.match_highlight_bg));
+        print!("{}", Theme::fg(theme.colors.match_highlight_fg));
+        print!("{}", Theme::bg(theme.colors.match_highlight_bg));
         let highlighted_section: String = chars[start..end.min(chars.len())].iter().collect();
         print!("{highlighted_section}");
         print!("{}", Theme::reset());
 
         if is_selected {
-            print!("{}", Theme::fg(&theme.colors.selection_fg));
-            print!("{}", Theme::bg(&theme.colors.selection_bg));
+            print!("{}", Theme::fg(theme.colors.selection_fg));
+            print!("{}", Theme::bg(theme.colors.selection_bg));
         }
 
         current_pos = end;

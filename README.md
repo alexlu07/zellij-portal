@@ -100,11 +100,6 @@ plugins {
         // Maximum directory depth for recursive scanning (default: 4)
         scan_depth "4"
 
-        // Built-in theme (optional)
-        // Options: catppuccin-mocha, catppuccin-latte,
-        //          catppuccin-frappe, catppuccin-macchiato
-        theme "catppuccin-mocha"
-
         // Working directory for the plugin (required)
         cwd "/Users/johndoe"
 
@@ -138,9 +133,24 @@ keybinds {
 | `scan_paths`   | String | `"~/Projects"`        | Comma-separated paths to scan for projects (Git repositories and `.zessionizer` marker files) |
 | `scan_depth`   | String | `"4"`                 | Maximum directory depth for scanning (1-10 recommended) |
 | `cwd`          | String | -                     | Full path of working directory for the plugin. Ex: `/Users/johndoe` |
-| `theme`        | String | `"catppuccin-mocha"` | Built-in theme name |
-| `theme_file`   | String | -                     | Path to custom TOML theme file (overrides `theme`) |
+| `theme_override` | String | -                   | Inline KDL `themes { ... }` document in Zellij's native theme format, pinning the plugin's colors (see below) |
+| `theme`        | String | -                     | Which theme to use when `theme_override` defines several |
 | `trace_level`  | String | -                     | Tracing level: trace, debug, info, warn, error |
+
+### Theming
+
+Colors follow your **active Zellij theme** automatically (delivered live via
+`ModeUpdate`, so theme switches apply without reloading the plugin). To pin
+different colors, set `theme_override` to a KDL themes document in Zellij's
+own theme format — both the styled (`text_unselected { ... }`) and the legacy
+palette (`fg`/`bg`/`red`/...) formats work, parsed by Zellij's own parser:
+
+```kdl
+theme_override "themes { pinned { fg \"#cdd6f4\"; bg \"#1e1e2e\"; red \"#f38ba8\"; green \"#a6e3a1\"; yellow \"#f9e2af\"; blue \"#89b4fa\"; magenta \"#f5c2e7\"; orange \"#fab387\"; cyan \"#94e2d5\"; black \"#181825\"; white \"#cdd6f4\"; } }"
+```
+
+The override must be inline (not a file path): the plugin sandbox cannot read
+arbitrary host files.
 
 ## Usage
 

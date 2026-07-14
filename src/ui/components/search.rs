@@ -33,7 +33,7 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     let inner_width = box_width.saturating_sub(2);
 
     position_cursor(row, SEARCH_BOX_MARGIN + 1);
-    print!("{}", Theme::fg(&theme.colors.search_bar_border));
+    print!("{}", Theme::fg(theme.colors.search_bar_border));
     print!("┌{}┐", "─".repeat(inner_width));
     print!("{}", Theme::reset());
 
@@ -53,25 +53,25 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     let text_len = shown.chars().count();
 
     position_cursor(row + 1, SEARCH_BOX_MARGIN + 1);
-    print!("{}", Theme::fg(&theme.colors.search_bar_border));
+    print!("{}", Theme::fg(theme.colors.search_bar_border));
     print!("│");
-    print!("{}", Theme::fg(&theme.colors.text_normal));
+    print!("{}", Theme::fg(theme.colors.text_normal));
     print!("{shown}");
     print!("{}", " ".repeat(text_area.saturating_sub(text_len)));
     print!(" ");
     print!("{}", Theme::bold());
-    print!("{}", Theme::fg(&theme.colors.mode_badge_fg));
+    print!("{}", Theme::fg(theme.colors.mode_badge_fg));
     print!("{}", Theme::bg(badge_bg(search.mode, theme)));
     print!("{badge}");
     print!("{}", Theme::reset());
-    print!("{}", Theme::fg(&theme.colors.search_bar_border));
+    print!("{}", Theme::fg(theme.colors.search_bar_border));
     print!("│");
     print!("{}", Theme::reset());
 
     render_cursor(row + 1, search, text_area, offset);
 
     position_cursor(row + 2, SEARCH_BOX_MARGIN + 1);
-    print!("{}", Theme::fg(&theme.colors.search_bar_border));
+    print!("{}", Theme::fg(theme.colors.search_bar_border));
     print!("└{}┘", "─".repeat(inner_width));
     print!("{}", Theme::reset());
 
@@ -79,13 +79,13 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
 }
 
 /// Background color for a mode badge.
-fn badge_bg(mode: ModeBadge, theme: &Theme) -> &str {
+const fn badge_bg(mode: ModeBadge, theme: &Theme) -> zellij_tile::prelude::PaletteColor {
     match mode {
-        ModeBadge::Normal => &theme.colors.mode_normal_bg,
-        ModeBadge::Insert => &theme.colors.mode_insert_bg,
-        ModeBadge::Visual => &theme.colors.mode_visual_bg,
-        ModeBadge::Replace => &theme.colors.mode_replace_bg,
-        ModeBadge::Rename => &theme.colors.mode_rename_bg,
+        ModeBadge::Normal => theme.colors.mode_normal_bg,
+        ModeBadge::Insert => theme.colors.mode_insert_bg,
+        ModeBadge::Visual => theme.colors.mode_visual_bg,
+        ModeBadge::Replace => theme.colors.mode_replace_bg,
+        ModeBadge::Rename => theme.colors.mode_rename_bg,
     }
 }
 

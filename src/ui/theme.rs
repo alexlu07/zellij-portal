@@ -1,303 +1,149 @@
-//! Theme management and ANSI escape sequence generation.
+//! Theme derived from Zellij's active theme.
 //!
-//! This module defines the color scheme system for the plugin, supporting both
-//! built-in themes (Catppuccin variants) and custom themes loaded from TOML files.
-//! It provides utilities for converting hex colors to ANSI escape sequences.
+//! The plugin has no theme format of its own: colors are semantic slots
+//! resolved from Zellij's [`Styling`] -- the same structure Zellij's built-in
+//! UI components consume. The runtime keeps the theme in sync with the user's
+//! Zellij theme via `ModeUpdate` events (`mode_info.style.colors`), so the
+//! plugin follows theme switches live. A config override (`theme_override`,
+//! inline KDL in Zellij's native theme format) can pin a different theme; see
+//! `Config`.
 //!
-//! # Built-in Themes
+//! # Slot mapping
 //!
-//! - `catppuccin-mocha`: Dark theme with warm tones (default)
-//! - `catppuccin-latte`: Light theme with soft pastels
-//! - `catppuccin-frappe`: Cool dark theme
-//! - `catppuccin-macchiato`: Warm dark theme
-//!
-//! # TOML Format
-//!
-//! ```toml
-//! name = "my-theme"
-//!
-//! [colors]
-//! header_fg = "#cdd6f4"
-//! selection_fg = "#1e1e2e"
-//! selection_bg = "#f5c2e7"
-//! text_normal = "#cdd6f4"
-//! text_dim = "#6c7086"
-//! border = "#45475a"
-//! search_bar_border = "#f5c2e7"
-//! match_highlight_fg = "#1e1e2e"
-//! match_highlight_bg = "#f9e2af"
-//! empty_state_fg = "#89b4fa"
-//! active_session_fg = "#f9e2af"
-//! ```
-//!
-//! # Example
-//!
-//! ```rust
-//! use crate::ui::theme::Theme;
-//!
-//! let theme = Theme::from_name("catppuccin-mocha").unwrap();
-//! println!("{}", Theme::fg(&theme.colors.header_fg));
-//! println!("{}Bold Text{}", Theme::bold(), Theme::reset());
-//! ```
+//! All mapping lives in [`Theme::from_styling`] so the choice of which Zellij
+//! style slot feeds which UI element is documented in exactly one place.
 
-use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
+use zellij_tile::prelude::{PaletteColor, Styling};
 
-/// Color scheme configuration for UI rendering.
-///
-/// Contains theme metadata and color definitions. Can be loaded from built-in
-/// themes or custom TOML files.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Color scheme for UI rendering, resolved from Zellij's [`Styling`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
-    /// Human-readable theme name.
-    pub name: String,
-    /// Color palette for all UI elements.
+    /// Semantic color slots for all UI elements.
     pub colors: ThemeColors,
 }
 
-/// Color definitions for all UI elements.
+/// Semantic color slots for all UI elements.
 ///
-/// All colors are specified as hex strings (e.g., "#cdd6f4"). Optional fields
-/// default to `None`, allowing themes to opt out of certain styling.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Values are Zellij [`PaletteColor`]s (24-bit RGB or 8-bit indexed,
+/// whichever the theme defines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeColors {
-    /// Header text color.
-    pub header_fg: String,
-    /// Optional header background color.
-    #[serde(default)]
-    pub header_bg: Option<String>,
+    /// Header (title bar) text color.
+    pub header_fg: PaletteColor,
 
     /// Selected row foreground color.
-    pub selection_fg: String,
+    pub selection_fg: PaletteColor,
     /// Selected row background color.
-    pub selection_bg: String,
+    pub selection_bg: PaletteColor,
 
     /// Normal text color.
-    pub text_normal: String,
-    /// Dimmed text color (footer, secondary info).
-    pub text_dim: String,
+    pub text_normal: PaletteColor,
+    /// Dimmed text color (footer, secondary info). Renderers pair this with
+    /// the ANSI dim attribute; the color itself matches normal text.
+    pub text_dim: PaletteColor,
 
-    /// Border and separator line color.
-    pub border: String,
+    /// Structural chrome lines (header/footer borders).
+    pub border: PaletteColor,
+    /// The rule separating the pinned current session from the results below
+    /// it. Accent-colored (unlike [`border`](Self::border)) so the split is
+    /// clearly visible.
+    pub separator: PaletteColor,
 
     /// Search bar border color.
-    pub search_bar_border: String,
+    pub search_bar_border: PaletteColor,
     /// Fuzzy match highlight foreground.
-    pub match_highlight_fg: String,
+    pub match_highlight_fg: PaletteColor,
     /// Fuzzy match highlight background.
-    pub match_highlight_bg: String,
+    pub match_highlight_bg: PaletteColor,
 
     /// Empty state message color.
-    pub empty_state_fg: String,
+    pub empty_state_fg: PaletteColor,
 
-    /// Active session indicator color.
-    pub active_session_fg: String,
+    /// Row marker color (`* ` current session / `~ ` pending rename).
+    pub active_session_fg: PaletteColor,
 
-    // Footer mode-badge colors. Serde-defaulted so existing theme files keep
-    // parsing; these become theme-driven when theming moves to Zellij's
-    // palette (roadmap: "Theme colors").
     /// Badge text color (shared by all mode badges).
-    #[serde(default = "default_mode_badge_fg")]
-    pub mode_badge_fg: String,
+    pub mode_badge_fg: PaletteColor,
     /// NORMAL badge background.
-    #[serde(default = "default_mode_normal_bg")]
-    pub mode_normal_bg: String,
+    pub mode_normal_bg: PaletteColor,
     /// INSERT badge background.
-    #[serde(default = "default_mode_insert_bg")]
-    pub mode_insert_bg: String,
+    pub mode_insert_bg: PaletteColor,
     /// VISUAL badge background.
-    #[serde(default = "default_mode_visual_bg")]
-    pub mode_visual_bg: String,
+    pub mode_visual_bg: PaletteColor,
     /// REPLACE badge background.
-    #[serde(default = "default_mode_replace_bg")]
-    pub mode_replace_bg: String,
+    pub mode_replace_bg: PaletteColor,
     /// RENAME badge background.
-    #[serde(default = "default_mode_rename_bg")]
-    pub mode_rename_bg: String,
-}
-
-// Catppuccin-mocha accents (base text on a colored block), matching the
-// bundled default theme until theming is reworked.
-fn default_mode_badge_fg() -> String {
-    "#1e1e2e".to_string()
-}
-fn default_mode_normal_bg() -> String {
-    "#89b4fa".to_string() // blue
-}
-fn default_mode_insert_bg() -> String {
-    "#a6e3a1".to_string() // green
-}
-fn default_mode_visual_bg() -> String {
-    "#cba6f7".to_string() // mauve
-}
-fn default_mode_replace_bg() -> String {
-    "#f38ba8".to_string() // red
-}
-fn default_mode_rename_bg() -> String {
-    "#fab387".to_string() // peach
+    pub mode_rename_bg: PaletteColor,
 }
 
 impl Theme {
-    /// Loads a built-in theme by name.
+    /// Resolves the semantic slots from a Zellij [`Styling`].
     ///
-    /// Supported names: `catppuccin-mocha`, `catppuccin-latte`,
-    /// `catppuccin-frappe`, `catppuccin-macchiato`.
-    ///
-    /// # Returns
-    ///
-    /// - `Some(Theme)` if the theme name is recognized
-    /// - `None` if the theme name is unknown
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use crate::ui::theme::Theme;
-    ///
-    /// let theme = Theme::from_name("catppuccin-mocha").unwrap();
-    /// assert_eq!(theme.name, "catppuccin-mocha");
-    /// ```
+    /// Mapping rationale (hues named after Zellij's own default theme):
+    /// - list rows use the `text`/`list` declarations, like Zellij's lists;
+    /// - the search box and the current-session separator use
+    ///   `frame_selected` ("the focused thing" -- green by default);
+    /// - chrome borders use `frame_unselected` when the theme defines it,
+    ///   else the text background (subtle either way);
+    /// - the mode badge is a Zellij ribbon (`ribbon_selected` = the status
+    ///   bar's active-mode block); per-mode backgrounds pull distinct accents:
+    ///   NORMAL = ribbon background (green), INSERT = `emphasis_1` (cyan),
+    ///   VISUAL = `emphasis_3` (magenta), REPLACE = `exit_code_error` (red),
+    ///   RENAME = `emphasis_0` (orange).
     #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        let toml_str = match name {
-            "catppuccin-mocha" => include_str!("../../themes/catppuccin-mocha.toml"),
-            "catppuccin-latte" => include_str!("../../themes/catppuccin-latte.toml"),
-            "catppuccin-frappe" => include_str!("../../themes/catppuccin-frappe.toml"),
-            "catppuccin-macchiato" => include_str!("../../themes/catppuccin-macchiato.toml"),
-            _ => return None,
-        };
-
-        toml::from_str(toml_str).ok()
-    }
-
-    /// Loads a theme from a TOML file.
-    ///
-    /// # Parameters
-    ///
-    /// * `path` - Path to the TOML file
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - The file cannot be read (file not found, permission denied, etc.)
-    /// - The TOML content cannot be parsed (invalid syntax, missing fields, type mismatches)
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use crate::ui::theme::Theme;
-    ///
-    /// let theme = Theme::from_file("/path/to/theme.toml")?;
-    /// # Ok::<(), String>(())
-    /// ```
-    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let contents =
-            fs::read_to_string(path).map_err(|e| format!("Failed to read theme file: {e}"))?;
-
-        toml::from_str(&contents).map_err(|e| format!("Failed to parse theme TOML: {e}"))
-    }
-
-    /// Converts a hex color to RGB tuple.
-    ///
-    /// Strips `#` prefix if present, validates length, and parses hex digits.
-    /// Returns `(255, 255, 255)` (white) on parse errors.
-    ///
-    /// # Parameters
-    ///
-    /// * `hex` - Hex color string (e.g., "#cdd6f4" or "cdd6f4")
-    ///
-    /// # Returns
-    ///
-    /// An `(r, g, b)` tuple with values 0-255.
-    fn hex_to_rgb(hex: &str) -> (u8, u8, u8) {
-        let hex = hex.trim_start_matches('#').trim();
-
-        if hex.len() != 6 {
-            return (255, 255, 255);
+    pub fn from_styling(s: &Styling) -> Self {
+        let text = s.text_unselected;
+        Self {
+            colors: ThemeColors {
+                header_fg: s.table_title.base,
+                selection_fg: s.list_selected.base,
+                selection_bg: s.list_selected.background,
+                text_normal: text.base,
+                text_dim: text.base,
+                border: s.frame_unselected.map_or(text.background, |d| d.base),
+                separator: s.frame_selected.base,
+                search_bar_border: s.frame_selected.base,
+                match_highlight_fg: text.background,
+                match_highlight_bg: text.emphasis_0,
+                empty_state_fg: text.emphasis_1,
+                active_session_fg: text.emphasis_0,
+                mode_badge_fg: s.ribbon_selected.base,
+                mode_normal_bg: s.ribbon_selected.background,
+                mode_insert_bg: text.emphasis_1,
+                mode_visual_bg: text.emphasis_3,
+                mode_replace_bg: s.exit_code_error.base,
+                mode_rename_bg: text.emphasis_0,
+            },
         }
-
-        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(255);
-        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(255);
-        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(255);
-
-        (r, g, b)
     }
 
-    /// Generates an ANSI 24-bit foreground color escape sequence.
-    ///
-    /// Converts a hex color to RGB and formats as `\x1b[38;2;r;g;bm`.
-    ///
-    /// # Parameters
-    ///
-    /// * `hex` - Hex color string (e.g., "#cdd6f4")
-    ///
-    /// # Returns
-    ///
-    /// An ANSI escape sequence string for foreground color.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use crate::ui::theme::Theme;
-    ///
-    /// let fg = Theme::fg("#cdd6f4");
-    /// print!("{}Colored text{}", fg, Theme::reset());
-    /// ```
+    /// Generates an ANSI foreground color escape sequence for a
+    /// [`PaletteColor`] (24-bit `38;2;r;g;b` or indexed `38;5;n`).
     #[must_use]
-    pub fn fg(hex: &str) -> String {
-        let (r, g, b) = Self::hex_to_rgb(hex);
-        format!("\u{001b}[38;2;{r};{g};{b}m")
+    pub fn fg(color: PaletteColor) -> String {
+        match color {
+            PaletteColor::Rgb((r, g, b)) => format!("\u{001b}[38;2;{r};{g};{b}m"),
+            PaletteColor::EightBit(n) => format!("\u{001b}[38;5;{n}m"),
+        }
     }
 
-    /// Generates an ANSI 24-bit background color escape sequence.
-    ///
-    /// Converts a hex color to RGB and formats as `\x1b[48;2;r;g;bm`.
-    ///
-    /// # Parameters
-    ///
-    /// * `hex` - Hex color string (e.g., "#f5c2e7")
-    ///
-    /// # Returns
-    ///
-    /// An ANSI escape sequence string for background color.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use crate::ui::theme::Theme;
-    ///
-    /// let bg = Theme::bg("#f5c2e7");
-    /// print!("{}Highlighted{}", bg, Theme::reset());
-    /// ```
+    /// Generates an ANSI background color escape sequence for a
+    /// [`PaletteColor`] (24-bit `48;2;r;g;b` or indexed `48;5;n`).
     #[must_use]
-    pub fn bg(hex: &str) -> String {
-        let (r, g, b) = Self::hex_to_rgb(hex);
-        format!("\u{001b}[48;2;{r};{g};{b}m")
+    pub fn bg(color: PaletteColor) -> String {
+        match color {
+            PaletteColor::Rgb((r, g, b)) => format!("\u{001b}[48;2;{r};{g};{b}m"),
+            PaletteColor::EightBit(n) => format!("\u{001b}[48;5;{n}m"),
+        }
     }
 
     /// Returns the ANSI bold escape sequence (`\x1b[1m`).
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use crate::ui::theme::Theme;
-    ///
-    /// print!("{}Bold text{}", Theme::bold(), Theme::reset());
-    /// ```
     #[must_use]
     pub const fn bold() -> &'static str {
         "\u{001b}[1m"
     }
 
     /// Returns the ANSI dim escape sequence (`\x1b[2m`).
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use crate::ui::theme::Theme;
-    ///
-    /// print!("{}Dimmed text{}", Theme::dim(), Theme::reset());
-    /// ```
     #[must_use]
     pub const fn dim() -> &'static str {
         "\u{001b}[2m"
@@ -306,14 +152,6 @@ impl Theme {
     /// Returns the ANSI reset escape sequence (`\x1b[0m`).
     ///
     /// Clears all styling (colors, bold, dim, etc.).
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use crate::ui::theme::Theme;
-    ///
-    /// print!("{}Styled{} Normal", Theme::bold(), Theme::reset());
-    /// ```
     #[must_use]
     pub const fn reset() -> &'static str {
         "\u{001b}[0m"
@@ -321,22 +159,41 @@ impl Theme {
 }
 
 impl Default for Theme {
-    /// Returns the default theme (Catppuccin Mocha).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the built-in theme fails to parse (should never occur).
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use zessionizer::ui::Theme;
-    ///
-    /// let theme = Theme::default();
-    /// assert_eq!(theme.name, "catppuccin-mocha");
-    /// ```
+    /// Zellij's built-in default theme; replaced by the live theme on the
+    /// first `ModeUpdate` (or by a config override at initialization).
     fn default() -> Self {
-        Self::from_name("catppuccin-mocha")
-            .expect("Built-in catppuccin-mocha theme should always parse")
+        Self::from_styling(&Styling::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fg_bg_encode_both_palette_color_variants() {
+        assert_eq!(
+            Theme::fg(PaletteColor::Rgb((1, 2, 3))),
+            "\u{1b}[38;2;1;2;3m"
+        );
+        assert_eq!(
+            Theme::bg(PaletteColor::Rgb((1, 2, 3))),
+            "\u{1b}[48;2;1;2;3m"
+        );
+        assert_eq!(Theme::fg(PaletteColor::EightBit(42)), "\u{1b}[38;5;42m");
+        assert_eq!(Theme::bg(PaletteColor::EightBit(42)), "\u{1b}[48;5;42m");
+    }
+
+    #[test]
+    fn default_theme_resolves_from_zellij_default_styling() {
+        let styling = Styling::default();
+        let theme = Theme::default();
+        assert_eq!(theme.colors.text_normal, styling.text_unselected.base);
+        assert_eq!(theme.colors.selection_bg, styling.list_selected.background);
+        assert_eq!(theme.colors.separator, styling.frame_selected.base);
+        assert_eq!(
+            theme.colors.mode_normal_bg,
+            styling.ribbon_selected.background
+        );
     }
 }

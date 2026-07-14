@@ -34,10 +34,12 @@ path = "src/main.rs"
 [dependencies]
 thiserror = "2.0"
 zellij-tile = "0.44.3"
+# Already in zellij-tile's tree; used directly for its zellij-native theme
+# parser (Themes::from_string) backing the theme_override config option.
+zellij-utils = "0.44.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = "0.4"
-toml = "0.8"
 fuzzy-matcher = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

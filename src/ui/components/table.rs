@@ -28,9 +28,10 @@ pub fn render_table_rows(row: usize, items: &[DisplayItem], theme: &Theme, cols:
     for item in items {
         if item.gap_before {
             // Horizontal rule between the pinned current session and the
-            // results below it, in the theme's border color.
+            // results below it. Accent-colored (the theme's separator slot)
+            // so the split is clearly visible.
             position_cursor(current_row, H_PAD + 1);
-            print!("{}", Theme::fg(&theme.colors.border));
+            print!("{}", Theme::fg(theme.colors.separator));
             print!("{}", "─".repeat(cols.saturating_sub(2 * H_PAD)));
             print!("{}", Theme::reset());
             current_row += 1;
@@ -81,10 +82,10 @@ fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) 
     position_cursor(row, H_PAD + 1);
 
     if item.is_selected {
-        print!("{}", Theme::fg(&theme.colors.selection_fg));
-        print!("{}", Theme::bg(&theme.colors.selection_bg));
+        print!("{}", Theme::fg(theme.colors.selection_fg));
+        print!("{}", Theme::bg(theme.colors.selection_bg));
     } else {
-        print!("{}", Theme::fg(&theme.colors.text_normal));
+        print!("{}", Theme::fg(theme.colors.text_normal));
     }
 
     // Fixed-width marker column: "* " for the current session, "~ " for a
@@ -97,12 +98,12 @@ fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) 
     } else {
         "  "
     };
-    print!("{}", Theme::fg(&theme.colors.active_session_fg));
+    print!("{}", Theme::fg(theme.colors.active_session_fg));
     print!("{indicator}");
     if item.is_selected {
-        print!("{}", Theme::fg(&theme.colors.selection_fg));
+        print!("{}", Theme::fg(theme.colors.selection_fg));
     } else {
-        print!("{}", Theme::fg(&theme.colors.text_normal));
+        print!("{}", Theme::fg(theme.colors.text_normal));
     }
 
     if item.highlight_ranges.is_empty() {

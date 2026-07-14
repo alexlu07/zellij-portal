@@ -51,10 +51,7 @@ pub fn render_header(row: usize, header: &HeaderInfo, theme: &Theme, cols: usize
 
     position_cursor(row, H_PAD + 1);
     print!("{}", Theme::bold());
-    print!("{}", Theme::fg(&theme.colors.header_fg));
-    if let Some(bg) = &theme.colors.header_bg {
-        print!("{}", Theme::bg(bg));
-    }
+    print!("{}", Theme::fg(theme.colors.header_fg));
 
     print!("{}", " ".repeat(padding));
     print!("{}", header.title);

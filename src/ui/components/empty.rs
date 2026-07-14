@@ -52,7 +52,7 @@ pub fn render_empty_state(empty: &EmptyState, theme: &Theme, cols: usize) {
     let msg_padding = (cols.saturating_sub(msg_len)) / 2;
 
     position_cursor(6, 1);
-    print!("{}", Theme::fg(&theme.colors.empty_state_fg));
+    print!("{}", Theme::fg(theme.colors.empty_state_fg));
     print!("{}", " ".repeat(msg_padding));
     print!("{}", empty.message);
     print!("{}", " ".repeat(cols.saturating_sub(msg_padding + msg_len)));
@@ -63,7 +63,7 @@ pub fn render_empty_state(empty: &EmptyState, theme: &Theme, cols: usize) {
 
     position_cursor(7, 1);
     print!("{}", Theme::dim());
-    print!("{}", Theme::fg(&theme.colors.text_dim));
+    print!("{}", Theme::fg(theme.colors.text_dim));
     print!("{}", " ".repeat(sub_padding));
     print!("{}", empty.subtitle);
     print!("{}", " ".repeat(cols.saturating_sub(sub_padding + sub_len)));
