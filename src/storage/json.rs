@@ -40,20 +40,16 @@ struct StorageData {
     #[serde(default)]
     last_session: Option<String>,
 
-    /// Custom session names, keyed by session identity (the backing directory
-    /// path, or the current session name for path-less orphans) -> desired
-    /// display label. Applied lazily when the backing session next becomes
-    /// current (Zellij only renames the current session).
+    /// Recently renamed sessions: old name -> (new name, unix timestamp of
+    /// the rename). Zellij's peer-session cache keeps reporting a renamed
+    /// session under its old name as a live peer for a few seconds; fresh
+    /// tombstones let a plugin instance map the stale old name to the new
+    /// one. Entries expire after [`TOMBSTONE_TTL_SECS`].
+    ///
+    /// (Named `rename_redirects` on disk; the pre-eager-rename
+    /// `rename_tombstones` field had a different shape and is ignored.)
     #[serde(default)]
-    pending_renames: HashMap<String, String>,
-
-    /// Old session names recently renamed away -> unix timestamp of the
-    /// rename. Zellij's peer-session cache keeps reporting a renamed session
-    /// under its old name as a live peer for a few seconds; fresh tombstones
-    /// let the UI suppress that phantom row. Entries expire after
-    /// [`TOMBSTONE_TTL_SECS`].
-    #[serde(default)]
-    rename_tombstones: HashMap<String, i64>,
+    rename_redirects: HashMap<String, (String, i64)>,
 }
 
 /// How long a rename tombstone stays fresh. Comfortably longer than the few
@@ -68,8 +64,7 @@ impl Default for StorageData {
             projects: HashMap::new(),
             sessions: Vec::new(),
             last_session: None,
-            pending_renames: HashMap::new(),
-            rename_tombstones: HashMap::new(),
+            rename_redirects: HashMap::new(),
         }
     }
 }
@@ -407,65 +402,31 @@ impl Storage for JsonStorage {
         Ok(self.data.last_session.clone())
     }
 
-    fn set_pending_rename(&mut self, key: &str, name: &str) -> Result<()> {
+    fn record_rename_tombstone(&mut self, old: &str, new: &str) -> Result<()> {
         let _span =
-            tracing::debug_span!("json_set_pending_rename", key = %key, name = %name).entered();
-
-        if self.data.pending_renames.get(key).map(String::as_str) == Some(name) {
-            return Ok(());
-        }
-        self.data
-            .pending_renames
-            .insert(key.to_string(), name.to_string());
-        self.dirty = true;
-        self.save_to_file()?;
-        Ok(())
-    }
-
-    fn clear_pending_rename(&mut self, key: &str) -> Result<()> {
-        let _span = tracing::debug_span!("json_clear_pending_rename", key = %key).entered();
-
-        if self.data.pending_renames.remove(key).is_some() {
-            self.dirty = true;
-            self.save_to_file()?;
-        }
-        Ok(())
-    }
-
-    fn get_all_pending_renames(&self) -> Result<Vec<(String, String)>> {
-        Ok(self
-            .data
-            .pending_renames
-            .iter()
-            .map(|(p, n)| (p.clone(), n.clone()))
-            .collect())
-    }
-
-    fn record_rename_tombstone(&mut self, old_name: &str) -> Result<()> {
-        let _span =
-            tracing::debug_span!("json_record_rename_tombstone", old_name = %old_name).entered();
+            tracing::debug_span!("json_record_rename_tombstone", old = %old, new = %new).entered();
 
         let now = chrono::Utc::now().timestamp();
         // Expired tombstones are pruned opportunistically on every write.
         self.data
-            .rename_tombstones
-            .retain(|_, ts| now - *ts <= TOMBSTONE_TTL_SECS);
+            .rename_redirects
+            .retain(|_, (_, ts)| now - *ts <= TOMBSTONE_TTL_SECS);
         self.data
-            .rename_tombstones
-            .insert(old_name.to_string(), now);
+            .rename_redirects
+            .insert(old.to_string(), (new.to_string(), now));
         self.dirty = true;
         self.save_to_file()?;
         Ok(())
     }
 
-    fn get_fresh_rename_tombstones(&self) -> Result<Vec<String>> {
+    fn get_fresh_rename_tombstones(&self) -> Result<Vec<(String, String)>> {
         let now = chrono::Utc::now().timestamp();
         Ok(self
             .data
-            .rename_tombstones
+            .rename_redirects
             .iter()
-            .filter(|(_, ts)| now - **ts <= TOMBSTONE_TTL_SECS)
-            .map(|(name, _)| name.clone())
+            .filter(|(_, (_, ts))| now - *ts <= TOMBSTONE_TTL_SECS)
+            .map(|(old, (new, _))| (old.clone(), new.clone()))
             .collect())
     }
 }

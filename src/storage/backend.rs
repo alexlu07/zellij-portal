@@ -130,47 +130,22 @@ pub trait Storage: Send {
     /// Returns an error if the read fails.
     fn get_last_session(&self) -> Result<Option<String>>;
 
-    /// Persists a custom session name: identity `key` -> display label `name`
-    /// (slash form; `/` is normalized to `:` at apply time). The key is the
-    /// directory the session was opened against (stable across renames), or the
-    /// session's current name for path-less orphans. Applied lazily the next
-    /// time that session becomes current (see the lazy-rename hack). Upserts.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the write fails.
-    fn set_pending_rename(&mut self, key: &str, name: &str) -> Result<()>;
-
-    /// Drops the custom name stored under `key` (killed session, or an
-    /// orphan's consumed name-keyed entry). No-op if none is stored.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the write fails.
-    fn clear_pending_rename(&mut self, key: &str) -> Result<()>;
-
-    /// Returns all stored custom names as `(identity_key, display_label)` pairs.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the read fails.
-    fn get_all_pending_renames(&self) -> Result<Vec<(String, String)>>;
-
-    /// Records that a session named `old_name` was just renamed away.
+    /// Records that a session was just renamed from `old` to `new`.
     ///
     /// Zellij's peer-session cache keeps reporting the old name as a live
-    /// session for a few seconds after a rename; a fresh tombstone lets the
-    /// UI suppress that phantom row. Tombstones expire on their own.
+    /// session for a few seconds after a rename; a fresh tombstone lets a
+    /// plugin instance map the stale old name to the new one. Tombstones
+    /// expire on their own.
     ///
     /// # Errors
     ///
     /// Returns an error if the write fails.
-    fn record_rename_tombstone(&mut self, old_name: &str) -> Result<()>;
+    fn record_rename_tombstone(&mut self, old: &str, new: &str) -> Result<()>;
 
-    /// Returns the session names with a still-fresh rename tombstone.
+    /// Returns the still-fresh rename tombstones as `(old, new)` name pairs.
     ///
     /// # Errors
     ///
     /// Returns an error if the read fails.
-    fn get_fresh_rename_tombstones(&self) -> Result<Vec<String>>;
+    fn get_fresh_rename_tombstones(&self) -> Result<Vec<(String, String)>>;
 }

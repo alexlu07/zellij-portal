@@ -28,5 +28,7 @@ pub mod naming;
 pub mod project;
 
 pub use error::{Result, ZessionizerError};
-pub use naming::{minimal_unique_suffix, to_real_session_name, SESSION_NAME_SEP};
+pub use naming::{
+    is_managed, managed_target, to_display_name, to_real_session_name, SESSION_NAME_SEP,
+};
 pub use project::Project;

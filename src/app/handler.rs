@@ -15,12 +15,13 @@
 
 use crate::app::editor::{Dir, EditorOutcome, KeyPress, ListCmd};
 use crate::app::modes::Screen;
+use crate::app::state::RenameOp;
 use crate::app::{Action, AppState};
 use crate::domain::error::Result;
-use crate::domain::{to_real_session_name, SESSION_NAME_SEP};
+use crate::domain::{managed_target, to_real_session_name};
 use crate::infrastructure::from_sandbox_path;
 use crate::worker::{WorkerMessage, WorkerResponse};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use zellij_tile::prelude::PermissionType;
 
@@ -46,6 +47,23 @@ pub enum Event {
         /// `get_session_list()` results (permission grant + timer poll) are
         /// authoritative; non-authoritative updates merge without removing.
         authoritative: bool,
+    },
+
+    /// Reports the outcome of an eager CLI rename (`zellij --session <old>
+    /// action rename-session <new>` issued via `run_command`). The rename was
+    /// already applied optimistically to in-memory state when it was issued;
+    /// success persists it, failure reverts it.
+    RenameCompleted {
+        /// The session name the rename was issued against.
+        old: String,
+        /// The name it was renamed to.
+        new: String,
+        /// Whether the CLI command exited successfully.
+        success: bool,
+        /// Whether the rename was issued by the reconciler (`true`) or typed
+        /// by the user in the `gr` prompt (`false`). Auto failures park
+        /// silently; user failures surface a hint.
+        auto: bool,
     },
 
     /// Reports directories discovered by a filesystem scan (every directory
@@ -92,22 +110,31 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
             current_session,
             authoritative,
         } => {
-            let added_count = active_sessions.difference(&state.active_sessions).count();
+            // Map the incoming names through fresh rename redirects: Zellij's
+            // peer cache keeps reporting a just-renamed session under its old
+            // name for a few seconds, and acting on that half-renamed view
+            // would render phantom rows and churn the name reconciler.
+            let incoming = state.ingest_session_names(active_sessions);
+            let current_session = current_session
+                .as_ref()
+                .map(|c| state.renamed.get(c).unwrap_or(c).clone());
+
+            let added_count = incoming.difference(&state.active_sessions).count();
             // Only an authoritative snapshot may *remove* sessions: a partial
             // subscription update (see the `authoritative` doc) would otherwise
-            // gut `active_sessions`, and the dedup rename -- whose uniqueness
-            // suffix and collision check both read the active set -- would
-            // rename the current session to its bare basename over a twin it
-            // can no longer see.
+            // gut `active_sessions`, and the name reconciler -- whose
+            // uniqueness suffix and collision check both read the active
+            // set -- would de-escalate a session's name over a twin it can no
+            // longer see.
             let removed_count = if *authoritative {
-                state.active_sessions.difference(active_sessions).count()
+                state.active_sessions.difference(&incoming).count()
             } else {
                 0
             };
-            let current_changed = &state.current_session != current_session;
+            let current_changed = state.current_session != current_session;
 
             tracing::debug!(
-                total_sessions = active_sessions.len(),
+                total_sessions = incoming.len(),
                 sessions_added = added_count,
                 sessions_removed = removed_count,
                 current_session = ?current_session,
@@ -116,26 +143,57 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
                 "session list updated"
             );
 
-            if added_count > 0 || removed_count > 0 || current_changed {
+            let changed = added_count > 0 || removed_count > 0 || current_changed;
+            if changed {
                 if *authoritative {
-                    state.active_sessions.clone_from(active_sessions);
+                    state.active_sessions = incoming;
                 } else {
-                    state
-                        .active_sessions
-                        .extend(active_sessions.iter().cloned());
+                    state.active_sessions.extend(incoming);
                 }
-                state.current_session.clone_from(current_session);
+                state.current_session = current_session;
                 // Deliberately do NOT prune `session_paths` here (even on
                 // authoritative updates): stale entries for dead sessions are
-                // inert (rows are built from `active_sessions` only), are
-                // cleaned on explicit kill, and keeping the old-keyed records
-                // lets frames rendered from a stale post-rename update still
-                // resolve their path and label.
+                // inert (rows are built from `active_sessions` only) and are
+                // cleaned on explicit kill.
                 state.apply_search_filter();
-                Ok((true, vec![]))
+            }
+
+            // Keep managed names minimal (escalate around new collisions,
+            // shrink when one disappears). Only a complete snapshot is a safe
+            // basis: a partial view would de-escalate over unseen twins.
+            let actions = if *authoritative {
+                reconcile_actions(state)
             } else {
-                tracing::debug!("sessions unchanged, skipping render");
-                Ok((false, vec![]))
+                vec![]
+            };
+            let renamed = !actions.is_empty();
+            Ok((changed || renamed, actions))
+        }
+        Event::RenameCompleted {
+            old,
+            new,
+            success,
+            auto,
+        } => {
+            if *success {
+                // The in-memory state was updated when the rename was issued;
+                // now that it stuck, persist the re-keyed records and the
+                // redirect tombstone (so a fresh instance opening within the
+                // stale window also maps the old name to the new one).
+                Ok((false, persist_rename_actions(state, old, new)))
+            } else {
+                // Zellij refuses a CLI rename back to a name the target's
+                // server remembers carrying. Revert and park the pair so the
+                // reconciler doesn't retry every poll tick; the name still
+                // converges natively once that session is current. Only a
+                // user-initiated (gr) failure warrants a visible hint.
+                tracing::warn!(old = %old, new = %new, auto = auto, "CLI rename refused; reverting and parking");
+                state.apply_rename(new, old);
+                state.failed_renames.insert((old.clone(), new.clone()));
+                if !auto {
+                    state.hint = Some(format!("zellij refused to rename {old} to {new}"));
+                }
+                Ok((true, vec![]))
             }
         }
         Event::ProjectsScanned { directories } => {
@@ -281,19 +339,18 @@ fn route_key_rename(state: &mut AppState, outcome: EditorOutcome) -> Result<(boo
     }
 }
 
-/// Commits the inline rename prompt.
+/// Commits the inline rename prompt: an **eager** rename of any session.
 ///
-/// The typed display label is normalized to a slash-free real name. An invalid
-/// name (empty, unchanged, or colliding with another live session) is rejected
-/// with a hint and the prompt stays open. Renaming the **current** session is
-/// applied immediately and then closes the plugin; renaming any other session is
-/// **queued** and applied when that session next becomes current -- the plugin
-/// stays open so the pending marker is visible.
+/// The typed name is normalized to a slash-free real name (typed `/` becomes
+/// `:`). An invalid name (empty, unchanged, or colliding with another live
+/// session) is rejected with a hint and the prompt stays open -- the collision
+/// check is load-bearing, because Zellij does not validate rename collisions
+/// itself (a colliding rename silently clobbers the other session's socket).
 ///
-/// The queue key is the session's identity: its backing directory when known
-/// (stable across renames), else its current name -- the best a path-less
-/// orphan has, at the cost that the queued rename is dropped if the session is
-/// renamed externally first.
+/// The current session renames via the native `rename_session` API; any other
+/// session goes through the `zellij` CLI (`Action::RenameSessionCli`, applied
+/// optimistically and reverted on `Event::RenameCompleted` failure). Either
+/// way the plugin stays open showing the renamed row.
 #[allow(clippy::unnecessary_wraps)]
 fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
     let Some(target) = state.rename_prompt.clone() else {
@@ -309,69 +366,81 @@ fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
         return Ok((true, vec![]));
     }
 
-    let label = state.query().trim().to_string();
+    let actions = issue_rename(
+        state,
+        &RenameOp {
+            old: target.name,
+            new: new_real,
+            is_current: target.is_current,
+        },
+        false,
+    );
 
-    if target.is_current {
-        // Immediate rename via Zellij's current-session API, then close.
-        let mut actions = vec![Action::RenameSession {
-            name: new_real.clone(),
+    // Back to the Sessions view; the row shows its new name.
+    state.rename_prompt = None;
+    state.hint = None;
+    state.editor.reset_normal();
+    state.apply_search_filter();
+    state.reset_selection();
+    Ok((true, actions))
+}
+
+/// Issues one eager rename: applies it to in-memory state (rows update
+/// immediately; stale Zellij updates are redirected) and returns the actions
+/// that perform it.
+///
+/// The current session uses the native `rename_session` API, which cannot
+/// report failure -- its persistence actions are emitted right away. Any other
+/// session goes through the `zellij` CLI; persistence waits for the success
+/// report on [`Event::RenameCompleted`], so a failed rename (reverted there)
+/// never poisons storage.
+fn issue_rename(state: &mut AppState, op: &RenameOp, auto: bool) -> Vec<Action> {
+    tracing::debug!(old = %op.old, new = %op.new, is_current = op.is_current, "issuing eager rename");
+    state.apply_rename(&op.old, &op.new);
+    if op.is_current {
+        let mut actions = vec![Action::RenameCurrentSession {
+            name: op.new.clone(),
         }];
-        state.apply_current_rename(&target.name, &new_real);
-        // Persist the chosen name so it (a) survives reopen and (b) suppresses
-        // duplicate auto-disambiguation, which would otherwise revert it. For an
-        // orphan the identity key is the name we just renamed *to*; inserted
-        // after `apply_current_rename` so this label wins over any mirrored
-        // stale one.
-        let key = if target.path.is_empty() {
-            new_real.clone()
-        } else {
-            target.path.clone()
-        };
-        state.pending_renames.insert(key.clone(), label.clone());
-        actions.push(Action::PostToWorker(WorkerMessage::set_pending_rename(
-            key, label,
-        )));
-        // Tombstone the old name so no phantom row renders while Zellij's
-        // peer cache catches up with the rename (this plugin instance closes
-        // right after, so the next instance needs it from storage).
-        actions.push(Action::PostToWorker(
-            WorkerMessage::record_rename_tombstone(target.name.clone()),
-        ));
-        if target.path.is_empty() {
-            // Any queued rename was keyed by the old name; it's consumed now.
-            actions.push(Action::PostToWorker(WorkerMessage::clear_pending_rename(
-                target.name.clone(),
-            )));
-        } else {
-            // Drop the now-stale old name->path record and store the new one.
-            actions.push(Action::PostToWorker(WorkerMessage::remove_sessions(vec![
-                target.name.clone(),
-            ])));
-            actions.push(Action::PostToWorker(WorkerMessage::record_session(
-                new_real.clone(),
-                target.path.clone(),
-            )));
-        }
-        actions.push(close_plugin(state));
-        Ok((false, actions))
+        actions.extend(persist_rename_actions(state, &op.old, &op.new));
+        actions
     } else {
-        // Deferred rename, applied when the target next becomes current.
-        let key = if target.path.is_empty() {
-            target.name.clone()
-        } else {
-            target.path.clone()
-        };
-        state.pending_renames.insert(key.clone(), label.clone());
-        let action = Action::PostToWorker(WorkerMessage::set_pending_rename(key, label));
-
-        // Back to the Sessions view; the row now previews the queued name.
-        state.rename_prompt = None;
-        state.hint = None;
-        state.editor.reset_normal();
-        state.apply_search_filter();
-        state.reset_selection();
-        Ok((true, vec![action]))
+        vec![Action::RenameSessionCli {
+            old: op.old.clone(),
+            new: op.new.clone(),
+            auto,
+        }]
     }
+}
+
+/// The worker messages that persist a completed rename: the old->new redirect
+/// tombstone (a fresh instance opening while Zellij's peer cache is still
+/// stale needs it) and the re-keyed session->path record.
+fn persist_rename_actions(state: &AppState, old: &str, new: &str) -> Vec<Action> {
+    let mut actions = vec![
+        Action::PostToWorker(WorkerMessage::record_rename_tombstone(
+            old.to_string(),
+            new.to_string(),
+        )),
+        Action::PostToWorker(WorkerMessage::remove_sessions(vec![old.to_string()])),
+    ];
+    // `apply_rename` already re-keyed the in-memory record to the new name.
+    if let Some(path) = state.session_paths.get(new) {
+        actions.push(Action::PostToWorker(WorkerMessage::record_session(
+            new.to_string(),
+            path.clone(),
+        )));
+    }
+    actions
+}
+
+/// Computes and issues the renames that keep every managed session name
+/// minimal (see [`AppState::reconcile_names`]). Applied ops update in-memory
+/// state immediately, so the returned actions and the rendered rows agree.
+fn reconcile_actions(state: &mut AppState) -> Vec<Action> {
+    let ops = state.reconcile_names();
+    ops.iter()
+        .flat_map(|op| issue_rename(state, op, true))
+        .collect()
 }
 
 /// Resets the view, then returns the close action.
@@ -428,15 +497,11 @@ fn do_select(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
 
     let action = match state.screen {
         Screen::Sessions => select_session(&project),
-        Screen::Picker => {
-            let AppState {
-                active_sessions,
-                session_paths,
-                renamed_away,
-                ..
-            } = state;
-            select_directory(&project, active_sessions, session_paths, renamed_away)
-        }
+        Screen::Picker => match select_directory(state, &project) {
+            Some(action) => action,
+            // No unique name derivable: a hint was set, stay open.
+            None => return Ok((true, vec![])),
+        },
     };
 
     // Persist the session->path record and the session we're leaving *before*
@@ -507,53 +572,58 @@ fn select_session(project: &crate::domain::Project) -> Action {
 /// session (e.g. ~/Projects/foo and ~/Code/foo). Two directories sharing a
 /// basename thus get distinct session names instead of clobbering. Records the
 /// session->path mapping for disambiguation.
-fn select_directory(
-    project: &crate::domain::Project,
-    active_sessions: &HashSet<String>,
-    session_paths: &mut HashMap<String, String>,
-    renamed_away: &HashSet<String>,
-) -> Action {
+fn select_directory(state: &mut AppState, project: &crate::domain::Project) -> Option<Action> {
     let project_path = project.path.clone();
 
     // A live session already backing this directory, under whatever name it
-    // currently carries: switch to it. Names just renamed away are excluded --
-    // during the phantom window both the old and new names appear active and
-    // both carry this path, and switching to the dead old name would make
-    // Zellij spawn a fresh session under it.
-    if let Some(existing) = active_sessions
+    // currently carries: switch to it. (Stale renamed-away names never appear
+    // in `active_sessions` -- incoming updates are mapped through the rename
+    // redirects.)
+    if let Some(existing) = state
+        .active_sessions
         .iter()
-        .filter(|name| !renamed_away.contains(*name))
-        .find(|name| session_paths.get(*name).is_some_and(|p| p == &project_path))
+        .find(|name| {
+            state
+                .session_paths
+                .get(*name)
+                .is_some_and(|p| p == &project_path)
+        })
+        .cloned()
     {
         tracing::debug!(session_name = %existing, project_path = %project_path, "switching to live session backing this directory");
-        return Action::SwitchSession {
-            name: existing.clone(),
+        return Some(Action::SwitchSession {
+            name: existing,
             path: PathBuf::from(project_path),
-        };
+        });
     }
 
-    let session_name = unique_session_name(&project_path, active_sessions, session_paths);
+    // Name the new session with the same formula the reconciler converges to:
+    // the shortest trailing fragment unique among the managed sessions' paths
+    // and clear of fixed names. That target provably can't equal a live
+    // managed name (it would be a tail of that session's path), so existing
+    // names stay stable and no create-then-rename bounce occurs.
+    let mut managed_paths = state.managed_session_paths();
+    managed_paths.push(&project_path);
+    let session_name = managed_target(&project_path, &managed_paths, &state.fixed_session_names());
 
-    // `unique_session_name` only returns a name that doesn't collide with a
-    // different path's session, so an existing session under this name is
-    // necessarily our own -> switch; otherwise create.
-    let switch_to_existing = active_sessions.contains(&session_name);
-
-    session_paths.insert(session_name.clone(), project_path.clone());
-
-    if switch_to_existing {
-        tracing::debug!(session_name = %session_name, project_path = %project_path, "switching to existing session for directory");
-        Action::SwitchSession {
-            name: session_name,
-            path: PathBuf::from(project_path),
-        }
-    } else {
-        tracing::debug!(session_name = %session_name, project_path = %project_path, "creating new session");
-        Action::CreateSession {
-            name: session_name,
-            path: PathBuf::from(project_path),
-        }
+    // Defense in depth: creating under a live name would make Zellij *switch*
+    // into that session instead of creating one. Unreachable per the argument
+    // above (short of the pathological full-path-equals-fixed-name case).
+    if session_name.is_empty() || state.active_sessions.contains(&session_name) {
+        tracing::debug!(session_name = %session_name, project_path = %project_path, "no unique name derivable; refusing to create");
+        state.hint = Some(format!("a session named {session_name} already exists"));
+        return None;
     }
+
+    state
+        .session_paths
+        .insert(session_name.clone(), project_path.clone());
+
+    tracing::debug!(session_name = %session_name, project_path = %project_path, "creating new session");
+    Some(Action::CreateSession {
+        name: session_name,
+        path: PathBuf::from(project_path),
+    })
 }
 
 /// Kills the highlighted session (Sessions screen only).
@@ -571,25 +641,12 @@ fn do_kill(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
     tracing::debug!(session_name = %name, "killing session");
     // Drop the path record now (in-memory and persisted) so a same-named project
     // opened later doesn't inherit a stale path.
-    let path = state.session_paths.remove(&name);
+    state.session_paths.remove(&name);
 
-    let mut actions = vec![Action::PostToWorker(WorkerMessage::remove_sessions(vec![
-        name.clone(),
-    ]))];
-
-    // Forget any custom name for this session too, so recreating one at the
-    // same identity (directory, or name for orphans) starts from the plain
-    // basename rather than the killed session's name.
-    let key = path
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| name.clone());
-    if state.pending_renames.remove(&key).is_some() {
-        actions.push(Action::PostToWorker(WorkerMessage::clear_pending_rename(
-            key,
-        )));
-    }
-
-    actions.push(Action::KillSession { name });
+    let actions = vec![
+        Action::PostToWorker(WorkerMessage::remove_sessions(vec![name.clone()])),
+        Action::KillSession { name },
+    ];
     Ok((false, actions))
 }
 
@@ -628,25 +685,33 @@ fn handle_worker_response(
         WorkerResponse::SessionsLoaded {
             sessions,
             last_session,
-            pending_renames,
             rename_tombstones,
         } => {
             state.sessions_loaded = true;
             state.last_session.clone_from(last_session);
-            // Fresh tombstones: a previous instance renamed these away, and
-            // Zellij's peer cache may still report them as live sessions.
-            state.renamed_away.extend(rename_tombstones.iter().cloned());
+            // Fresh redirect tombstones: a previous instance renamed these,
+            // and Zellij's peer cache may still report the old names as live
+            // sessions; incoming updates map them to the new names.
+            for (old, new) in rename_tombstones {
+                state.renamed.insert(old.clone(), new.clone());
+            }
             // Adopt every recorded path; rows are only ever built from
-            // `active_sessions`, and the next `SessionUpdate` prunes
-            // `session_paths` down to live sessions, so stale records here are
-            // harmless and just wait to be dropped.
+            // `active_sessions`, so stale records for dead sessions are
+            // harmless (they're cleaned on explicit kill).
             for (name, path) in sessions {
                 state.session_paths.insert(name.clone(), path.clone());
             }
-            // Queued renames are keyed by path and applied when the backing
-            // session next becomes current (see `pending_current_rename`).
-            for (path, label) in pending_renames {
-                state.pending_renames.insert(path.clone(), label.clone());
+            // The active set (and current/last markers) may have been
+            // ingested before the redirects arrived; re-map them so no stale
+            // old name lingers.
+            let names = state.active_sessions.clone();
+            state.active_sessions = state.ingest_session_names(&names);
+            for marker in [&mut state.current_session, &mut state.last_session] {
+                if let Some(name) = marker.as_ref() {
+                    if let Some(new) = state.renamed.get(name) {
+                        *marker = Some(new.clone());
+                    }
+                }
             }
             state.apply_search_filter();
             Ok((true, vec![]))
@@ -668,46 +733,6 @@ fn basename(path: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown")
         .to_string()
-}
-
-/// Derives a session name for `path`: the basename when unique, otherwise the
-/// fewest trailing path components that avoid colliding with a *different*
-/// live session.
-///
-/// A name collides when a session by that name is already live and is **not**
-/// the one we opened for this very path (`session_paths` maps name -> path; an
-/// unknown-origin session with no record is treated as a collision so we don't
-/// silently adopt it). Example: with `~/Projects/foo` already open as `foo`,
-/// selecting `~/Code/foo` yields `Code:foo`.
-///
-/// Components are joined with [`SESSION_NAME_SEP`] (`:`), never `/`, because
-/// Zellij rejects session names containing `/` (the create would otherwise
-/// silently no-op). The user-facing list still renders the `/` form.
-fn unique_session_name(
-    path: &str,
-    active: &HashSet<String>,
-    session_paths: &HashMap<String, String>,
-) -> String {
-    let components: Vec<&str> = path
-        .trim_end_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if components.is_empty() {
-        return "unknown".to_string();
-    }
-
-    for take in 1..=components.len() {
-        let candidate = components[components.len() - take..].join(SESSION_NAME_SEP);
-        let collides = active.contains(&candidate)
-            && session_paths.get(&candidate).map_or(true, |p| p != path);
-        if !collides {
-            return candidate;
-        }
-    }
-
-    components.join(SESSION_NAME_SEP)
 }
 
 #[cfg(test)]
@@ -822,59 +847,40 @@ mod tests {
     }
 
     #[test]
-    fn unique_name_is_basename_without_collision() {
-        let active = HashSet::new();
-        let paths = HashMap::new();
-        assert_eq!(
-            unique_session_name("~/Projects/foo", &active, &paths),
-            "foo"
+    fn create_qualifies_against_a_fixed_session() {
+        // An orphan session "foo" (unknown origin, no path record) occupies
+        // the bare rung; creating ~/Code/foo must qualify.
+        let mut state = picker_state_with_project("~/Code/foo");
+        state.active_sessions.insert("foo".to_string());
+        state.apply_search_filter();
+
+        let (_, actions) = do_select(&mut state).unwrap();
+        assert!(
+            matches!(
+                actions.last(),
+                Some(Action::CreateSession { name, .. }) if name == "Code:foo"
+            ),
+            "expected a qualified create, got {actions:?}"
         );
     }
 
     #[test]
-    fn unique_name_qualifies_on_collision() {
-        // "foo" is live for ~/Projects/foo; selecting ~/Code/foo must qualify.
-        let mut active = HashSet::new();
-        active.insert("foo".to_string());
-        let mut paths = HashMap::new();
-        paths.insert("foo".to_string(), "~/Projects/foo".to_string());
+    fn create_qualifies_against_a_managed_twin_and_never_contains_slash() {
+        // Two same-basename sessions live (one already deep-qualified);
+        // creating a third twin must climb to a unique, slash-free name.
+        let mut state = picker_state_with_project("~/b/a/x");
+        for (name, path) in [("x", "~/q/a/x"), ("a:x", "~/p/a/x")] {
+            state.active_sessions.insert(name.to_string());
+            state
+                .session_paths
+                .insert(name.to_string(), path.to_string());
+        }
+        state.apply_search_filter();
 
-        assert_eq!(
-            unique_session_name("~/Code/foo", &active, &paths),
-            "Code:foo"
-        );
-        // Re-selecting the original path keeps the bare name (it's ours).
-        assert_eq!(
-            unique_session_name("~/Projects/foo", &active, &paths),
-            "foo"
-        );
-    }
-
-    #[test]
-    fn unique_name_qualifies_against_unknown_session() {
-        // A session "foo" of unknown origin (no path record) is a collision.
-        let mut active = HashSet::new();
-        active.insert("foo".to_string());
-        let paths = HashMap::new();
-
-        assert_eq!(
-            unique_session_name("~/Code/foo", &active, &paths),
-            "Code:foo"
-        );
-    }
-
-    #[test]
-    fn unique_name_never_contains_slash_on_deep_collision() {
-        // Regression: Zellij rejects session names containing '/'. A deep
-        // collision must still yield a slash-free (valid) name.
-        let mut active = HashSet::new();
-        active.insert("x".to_string());
-        active.insert("a:x".to_string());
-        let mut paths = HashMap::new();
-        paths.insert("x".to_string(), "~/q/a/x".to_string());
-        paths.insert("a:x".to_string(), "~/p/a/x".to_string());
-
-        let name = unique_session_name("~/b/a/x", &active, &paths);
+        let (_, actions) = do_select(&mut state).unwrap();
+        let Some(Action::CreateSession { name, .. }) = actions.last() else {
+            panic!("expected a create, got {actions:?}");
+        };
         assert!(!name.contains('/'), "got {name:?}");
         assert_eq!(name, "b:a:x");
     }
@@ -949,20 +955,35 @@ mod tests {
     }
 
     #[test]
-    fn selecting_directory_ignores_renamed_away_phantom() {
-        // Phantom window right after a rename: old and new names both look
-        // active and both carry this path. The switch must target the live new
-        // name -- targeting the dead old one would spawn a fresh session.
+    fn selecting_directory_after_rename_targets_the_new_name() {
+        // Phantom window right after a rename: Zellij still reports the old
+        // name. The redirect keeps the active set on the new name, so a
+        // stale update can't resurrect the old one and the switch targets the
+        // live session -- targeting the dead old name would spawn a fresh
+        // session under it.
         let path = "~/Projects/robocup-mj/austinvilla-system";
         let mut state = picker_state_with_project(path);
-        for name in ["austinvilla-system", "robocup-mj:austinvilla-system"] {
-            state.active_sessions.insert(name.to_string());
-            state
-                .session_paths
-                .insert(name.to_string(), path.to_string());
-        }
-        state.renamed_away.insert("austinvilla-system".to_string());
-        state.apply_search_filter();
+        state
+            .active_sessions
+            .insert("austinvilla-system".to_string());
+        state
+            .session_paths
+            .insert("austinvilla-system".to_string(), path.to_string());
+        state.apply_rename("austinvilla-system", "robocup-mj:austinvilla-system");
+
+        // A stale update still carrying the old name changes nothing.
+        let mut stale = HashSet::new();
+        stale.insert("austinvilla-system".to_string());
+        handle_event(
+            &mut state,
+            &Event::SessionUpdate {
+                active_sessions: stale,
+                current_session: None,
+                authoritative: false,
+            },
+        )
+        .unwrap();
+        assert!(!state.active_sessions.contains("austinvilla-system"));
 
         let (_, actions) = do_select(&mut state).unwrap();
         assert!(
@@ -1118,15 +1139,14 @@ mod tests {
         handle_event(
             &mut state,
             &Event::WorkerResponse(WorkerResponse::SessionsLoaded {
-                sessions: vec![("robocup:av".to_string(), "~/a/robocup/av".to_string())],
-                last_session: Some("robocup:av".to_string()),
-                pending_renames: vec![],
+                sessions: vec![("av".to_string(), "~/a/robocup/av".to_string())],
+                last_session: Some("av".to_string()),
                 rename_tombstones: vec![],
             }),
         )
         .unwrap();
         assert_eq!(
-            state.session_paths.get("robocup:av").map(String::as_str),
+            state.session_paths.get("av").map(String::as_str),
             Some("~/a/robocup/av")
         );
 
@@ -1144,7 +1164,7 @@ mod tests {
         .unwrap();
         // The recorded path must NOT have been pruned.
         assert_eq!(
-            state.session_paths.get("robocup:av").map(String::as_str),
+            state.session_paths.get("av").map(String::as_str),
             Some("~/a/robocup/av"),
             "incomplete update wrongly dropped a loaded path"
         );
@@ -1152,7 +1172,7 @@ mod tests {
         // Full update arrives; path still present.
         let mut full = HashSet::new();
         full.insert("main".to_string());
-        full.insert("robocup:av".to_string());
+        full.insert("av".to_string());
         handle_event(
             &mut state,
             &Event::SessionUpdate {
@@ -1163,7 +1183,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            state.session_paths.get("robocup:av").map(String::as_str),
+            state.session_paths.get("av").map(String::as_str),
             Some("~/a/robocup/av")
         );
     }
@@ -1172,14 +1192,15 @@ mod tests {
     fn partial_update_never_removes_sessions_or_triggers_bare_rename() {
         // Regression (the AMRL/robocup revert): a partial subscription update
         // carrying only the current session must not gut `active_sessions` --
-        // otherwise the dedup rename loses sight of the basename twin, computes
-        // the bare basename as "unique", passes the collision check, and
-        // renames the current session backwards.
+        // otherwise the reconciler would lose sight of the basename twin,
+        // compute the bare basename as minimal, and de-escalate the current
+        // session's name backwards over the unseen twin.
         let mut state = empty_state();
-        state.lazy_rename = true;
-        state.rename_duplicates = true;
         for (name, path) in [
-            ("austinvilla-system", "~/P/robocup-mj/austinvilla-system"),
+            (
+                "robocup-mj:austinvilla-system",
+                "~/P/robocup-mj/austinvilla-system",
+            ),
             ("AMRL:austinvilla-system", "~/P/AMRL/austinvilla-system"),
         ] {
             state.active_sessions.insert(name.to_string());
@@ -1189,14 +1210,13 @@ mod tests {
         }
         state.current_session = Some("AMRL:austinvilla-system".to_string());
         state.apply_search_filter();
-        // Fully-informed state: the current session's name is already the
-        // minimal unique suffix, nothing to rename.
-        assert!(state.pending_current_rename().is_none());
+        // Fully-informed state is already minimal: nothing to rename.
+        assert!(state.reconcile_names().is_empty());
 
         // Partial update: only the current session (cold peer cache).
         let mut only_current = HashSet::new();
         only_current.insert("AMRL:austinvilla-system".to_string());
-        handle_event(
+        let (_, actions) = handle_event(
             &mut state,
             &Event::SessionUpdate {
                 active_sessions: only_current,
@@ -1206,17 +1226,20 @@ mod tests {
         )
         .unwrap();
 
-        // The twin is still known and no bare-basename rename is produced.
-        assert!(state.active_sessions.contains("austinvilla-system"));
+        // The twin is still known and no rename was issued off the partial view.
+        assert!(state
+            .active_sessions
+            .contains("robocup-mj:austinvilla-system"));
         assert!(
-            state.pending_current_rename().is_none(),
-            "partial update must not trigger a rename to the bare basename"
+            actions.is_empty(),
+            "partial update must not trigger renames: {actions:?}"
         );
 
-        // An authoritative snapshot still removes dead sessions.
+        // An authoritative snapshot removes the dead twin -- and now the
+        // eager de-escalation legitimately shrinks the survivor's name.
         let mut full = HashSet::new();
         full.insert("AMRL:austinvilla-system".to_string());
-        handle_event(
+        let (_, actions) = handle_event(
             &mut state,
             &Event::SessionUpdate {
                 active_sessions: full,
@@ -1225,7 +1248,17 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!state.active_sessions.contains("austinvilla-system"));
+        assert!(!state
+            .active_sessions
+            .contains("robocup-mj:austinvilla-system"));
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::RenameCurrentSession { name } if name == "austinvilla-system"
+            )),
+            "expected eager de-escalation of the survivor, got {actions:?}"
+        );
+        assert_eq!(state.current_session.as_deref(), Some("austinvilla-system"));
     }
 
     #[test]
@@ -1256,11 +1289,11 @@ mod tests {
     }
 
     #[test]
-    fn rename_orphan_session_queues_by_name() {
-        // A non-current, path-less session is renamable: the custom name is
-        // queued under its current name (the only identity an orphan has).
+    fn rename_other_session_is_eager_via_cli() {
+        // A non-current session renames immediately through the Zellij CLI;
+        // the row shows the new name right away and persistence waits for the
+        // success report.
         let mut state = empty_state();
-        state.lazy_rename = true;
         state.active_sessions.insert("cur".to_string());
         state.active_sessions.insert("other".to_string());
         state.current_session = Some("cur".to_string());
@@ -1281,24 +1314,154 @@ mod tests {
         let (_, actions) =
             handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Enter))).unwrap();
 
-        // Queued in memory (name-keyed) and persisted; prompt closed.
-        assert_eq!(
-            state.pending_renames.get("other").map(String::as_str),
-            Some("fancy")
-        );
         assert!(actions.iter().any(|a| matches!(
             a,
-            Action::PostToWorker(WorkerMessage::SetPendingRename { key, name, .. })
-                if key == "other" && name == "fancy"
+            Action::RenameSessionCli { old, new, auto: false } if old == "other" && new == "fancy"
         )));
+        // Nothing persisted yet -- that waits for the success report.
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::PostToWorker(_))),
+            "persistence must wait for RenameCompleted: {actions:?}"
+        );
         assert!(state.rename_prompt.is_none());
-        // The row now previews the queued name.
-        let row = state
-            .filtered_projects
-            .iter()
-            .find(|p| p.name == "other")
-            .unwrap();
-        assert_eq!(row.label(), "fancy");
+        // The rename applied optimistically: the row already shows the new name.
+        assert!(state.active_sessions.contains("fancy"));
+        assert!(!state.active_sessions.contains("other"));
+
+        // Success report persists the redirect tombstone.
+        let (_, actions) = handle_event(
+            &mut state,
+            &Event::RenameCompleted {
+                old: "other".to_string(),
+                new: "fancy".to_string(),
+                success: true,
+                auto: false,
+            },
+        )
+        .unwrap();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::PostToWorker(WorkerMessage::RecordRenameTombstone { old, new, .. })
+                if old == "other" && new == "fancy"
+        )));
+    }
+
+    #[test]
+    fn refused_auto_rename_is_parked_and_not_retried() {
+        // A de-escalation the CLI refused must not be re-issued every poll
+        // tick -- but the native path (once the session is current) stays
+        // available, which is how the name eventually converges.
+        let mut state = empty_state();
+        state.active_sessions.insert("Projects:foo".to_string());
+        state
+            .session_paths
+            .insert("Projects:foo".to_string(), "~/Projects/foo".to_string());
+        state.apply_search_filter();
+
+        // The reconciler shrinks the lone qualified name via the CLI.
+        let actions = reconcile_actions(&mut state);
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::RenameSessionCli { old, new, auto: true }
+                    if old == "Projects:foo" && new == "foo"
+            )),
+            "expected a CLI de-escalation: {actions:?}"
+        );
+
+        // Zellij refuses; the failure reverts and parks the pair (auto => no
+        // hint).
+        handle_event(
+            &mut state,
+            &Event::RenameCompleted {
+                old: "Projects:foo".to_string(),
+                new: "foo".to_string(),
+                success: false,
+                auto: true,
+            },
+        )
+        .unwrap();
+        assert!(state.hint.is_none());
+        assert!(
+            state.reconcile_names().is_empty(),
+            "parked rename was re-issued"
+        );
+
+        // Once the session is current, the native path is exempt.
+        state.current_session = Some("Projects:foo".to_string());
+        let ops = state.reconcile_names();
+        assert_eq!(ops.len(), 1, "native de-escalation must not be parked");
+        assert!(ops[0].is_current);
+    }
+
+    #[test]
+    fn failed_cli_rename_reverts_optimistic_state() {
+        let mut state = empty_state();
+        state.active_sessions.insert("cur".to_string());
+        state.active_sessions.insert("other".to_string());
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+        state.apply_rename("other", "fancy");
+        assert!(state.active_sessions.contains("fancy"));
+
+        let (render, actions) = handle_event(
+            &mut state,
+            &Event::RenameCompleted {
+                old: "other".to_string(),
+                new: "fancy".to_string(),
+                success: false,
+                auto: false,
+            },
+        )
+        .unwrap();
+        assert!(render);
+        assert!(actions.is_empty());
+        assert!(state.active_sessions.contains("other"));
+        assert!(!state.active_sessions.contains("fancy"));
+        assert!(state.hint.is_some());
+    }
+
+    #[test]
+    fn rename_current_session_is_native_and_persists_immediately() {
+        let mut state = empty_state();
+        state.active_sessions.insert("cur".to_string());
+        state
+            .session_paths
+            .insert("cur".to_string(), "~/p/cur".to_string());
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        state.move_selection_up(); // onto the pinned current row
+        handle_event(&mut state, &Event::Key(KeyPress::ch('g'))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('r'))).unwrap();
+        assert!(state
+            .rename_prompt
+            .as_ref()
+            .is_some_and(|target| target.is_current));
+        state.editor.set_text("My/Thing");
+        let (_, actions) =
+            handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Enter))).unwrap();
+
+        // Typed `/` normalizes to `:`; native rename + immediate persistence
+        // (tombstone, dropped old record, re-keyed path record).
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::RenameCurrentSession { name } if name == "My:Thing"
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::PostToWorker(WorkerMessage::RecordRenameTombstone { old, new, .. })
+                if old == "cur" && new == "My:Thing"
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::PostToWorker(WorkerMessage::RecordSession { name, project_path, .. })
+                if name == "My:Thing" && project_path == "~/p/cur"
+        )));
+        assert_eq!(state.current_session.as_deref(), Some("My:Thing"));
+        // The plugin stays open (no CloseFocus).
+        assert!(!actions.iter().any(|a| matches!(a, Action::CloseFocus)));
     }
 
     #[test]

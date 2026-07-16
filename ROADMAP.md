@@ -30,9 +30,26 @@ in a nested bullet under the item.
   - `start_mode "insert"` (default) / `"normal"` sets the editor mode at plugin launch
   - launch only: entering the picker via `n` still starts in insert; invalid values
     fall back to insert
+- [x] Eager rename rework (foundation for pathless/named sessions)
+  - renames apply immediately to ANY session: native API for the current one,
+    `zellij --session <old> action rename-session <new>` via `run_command` for others
+  - label/real-name split deleted: names are real zellij names; display only swaps `:`→`/`;
+    deleted pending renames, lazy apply, `~` marker, `lazy_rename` + `rename_duplicates` configs
+  - managed vs fixed names inferred (name equals a trailing suffix of the session's path
+    = managed); one reconciler keeps managed names minimal: escalates on new collisions,
+    de-escalates when they disappear; custom/orphan/external names are never touched
+  - zellij quirks handled: rename collisions are NOT validated by zellij (silently clobbers
+    the target's socket — we pre-validate every rename); a session's server remembers its
+    former names and refuses CLI renames back to one — parked after one attempt, converges
+    natively next time that session is current
+  - peer-cache staleness: old→new rename redirects (in-memory + persisted tombstones)
+    map stale session lists, so no phantom rows and no reconcile churn
 - [ ] Pathless session creation
   - create a session with a bare name and no cwd (picker affordance or separate prompt)
   - reuse the `/`→`:` naming rules from rename/create
+  - design note: an explicitly named session is a *fixed* name (never auto-renamed) and
+    gets no session→path record — which also makes named-create-with-cwd the clean
+    multiple-sessions-per-path affordance
 - [ ] Fix insert-mode cursor hiding the character under it
   - the thin `▏` caret is drawn *over* the cursor cell, so the character there visually
     disappears — looks like a deletion; caret must not replace the char it sits on

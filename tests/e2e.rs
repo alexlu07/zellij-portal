@@ -93,10 +93,10 @@ impl World {
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::create_dir_all(&zellij_sock).unwrap();
 
-        // Mirrors the real setup: plugin bound to Alt-s as a floating pane,
-        // with the lazy-rename features on. Zellij's default keybinds are
-        // deliberately kept (tests must experience the same key shadowing a
-        // real user does -- e.g. Ctrl-n is Zellij's resize mode).
+        // Mirrors the real setup: plugin bound to Alt-s as a floating pane.
+        // Zellij's default keybinds are deliberately kept (tests must
+        // experience the same key shadowing a real user does -- e.g. Ctrl-n is
+        // Zellij's resize mode).
         let config = format!(
             r#"default_shell "/bin/zsh"
 pane_frames false
@@ -112,8 +112,6 @@ keybinds {{
                 move_to_focused_tab true
                 scan_paths "~/Projects"
                 scan_depth "3"
-                lazy_rename "true"
-                rename_duplicates "true"
                 {plugin_extra}
             }}
         }}
@@ -428,18 +426,18 @@ fn row_names(capture: &str) -> Vec<String> {
     names
 }
 
-/// The user's dedup scenario, end to end: two directories sharing a basename
-/// become two sessions with disambiguated names, labels preview correctly,
-/// and -- the historical bug -- switching into the bare-named twin renames it
-/// *forward* to its qualified name and never reverts anything.
+/// The dedup scenario, end to end with eager renames: two directories sharing
+/// a basename become two sessions with minimal qualified names *immediately*
+/// (the bare twin escalates via the CLI, no switch-in required), nothing ever
+/// reverts, and killing one twin de-escalates the survivor's name back to the
+/// bare basename.
 #[test]
 #[ignore = "e2e: requires tmux + zellij; run via make e2e"]
-fn dedup_twins_rename_forward_and_never_revert() {
+fn dedup_twins_escalate_eagerly_and_deescalate_on_kill() {
     let w = World::new("dedup");
     w.spawn("w1", "alpha");
 
-    // Create the first twin; we land inside it (a project-cwd session, which
-    // is exactly the storage-fragmentation trap).
+    // Create the first twin; we land inside it.
     w.open_plugin("w1");
     w.create_from_picker("w1", "robocup austin", "austinvilla-system");
 
@@ -448,33 +446,18 @@ fn dedup_twins_rename_forward_and_never_revert() {
     w.open_plugin("w1");
     w.create_from_picker("w1", "AMRL austin", "AMRL:austinvilla-system");
 
-    // The list inside the AMRL session: current pinned with its display
-    // label, the bare-named twin previewing its queued dedup rename.
+    // Opening the plugin (first authoritative snapshot with both twins and
+    // their paths) escalates the bare-named twin eagerly -- while it is NOT
+    // the current session, via `zellij action rename-session`.
     w.open_plugin("w1");
-    w.wait_until("w1", "disambiguated labels with pending marker", |c| {
-        c.contains("* AMRL/austinvilla-system") && c.contains("~ robocup-mj/austinvilla-system")
+    w.wait_sessions("w1", "bare twin escalated eagerly", |names| {
+        names.iter().any(|n| n == "robocup-mj:austinvilla-system")
+            && names.iter().any(|n| n == "AMRL:austinvilla-system")
+            && !names.iter().any(|n| n == "austinvilla-system")
     });
 
-    // Switch to the bare-named twin (it is the default cursor row: the
-    // session we most recently switched away from).
-    w.key("w1", "Escape");
-    w.key("w1", "Enter");
-    w.wait_attached("w1", "austinvilla-system");
-
-    // Opening the plugin inside it applies the queued dedup rename.
-    w.open_plugin("w1");
-    w.wait_sessions(
-        "w1",
-        "bare twin renamed forward to qualified name",
-        |names| {
-            names.iter().any(|n| n == "robocup-mj:austinvilla-system")
-                && names.iter().any(|n| n == "AMRL:austinvilla-system")
-                && !names.iter().any(|n| n == "austinvilla-system")
-        },
-    );
-
-    // THE regression: give it several session-poll ticks -- nothing may
-    // revert to the bare basename, and the twin must keep its name.
+    // Stability: several session-poll ticks later, nothing has reverted to
+    // the bare basename or duplicated.
     sleep(SETTLE);
     let mut names = w.sessions();
     names.sort();
@@ -485,19 +468,36 @@ fn dedup_twins_rename_forward_and_never_revert() {
             "alpha".to_string(),
             "robocup-mj:austinvilla-system".to_string(),
         ],
-        "session names reverted or duplicated after the dedup rename"
+        "session names reverted or duplicated after eager escalation"
     );
 
-    // And the UI agrees: current row carries the qualified label and its path.
-    let cap = w.wait_until("w1", "current row shows qualified label", |c| {
-        c.contains("* robocup-mj/austinvilla-system")
-            && c.contains("~/Projects/robocup-mj/austinvilla-system")
+    // The UI shows the qualified names in slash form; no bare row lingers.
+    let cap = w.wait_until("w1", "qualified labels rendered", |c| {
+        c.contains("* AMRL/austinvilla-system") && c.contains("robocup-mj/austinvilla-system")
     });
     let rows = row_names(&cap);
     assert!(
         !rows.iter().any(|r| r == "austinvilla-system"),
         "bare-basename row still listed: {rows:?}"
     );
+
+    // Kill the robocup twin from the list: the surviving AMRL twin's
+    // qualified name is no longer needed and de-escalates back to the bare
+    // basename (a native rename -- it's the current session).
+    w.text("w1", "robocup");
+    w.wait_until("w1", "twin row filtered in", |c| {
+        row_names(c)
+            .iter()
+            .any(|r| r == "robocup-mj/austinvilla-system")
+    });
+    w.key("w1", "Escape");
+    w.key("w1", "K");
+    w.wait_sessions("w1", "survivor de-escalated after kill", |names| {
+        names == ["alpha", "austinvilla-system"]
+    });
+    w.wait_until("w1", "pinned row shows the shrunk name", |c| {
+        c.contains("* austinvilla-system")
+    });
 }
 
 /// Renaming the current session via `gr` must leave exactly one session, under
@@ -517,7 +517,7 @@ fn rename_current_session_leaves_no_duplicate() {
     w.retype_rename("w1", "renamed-alpha");
     w.key("w1", "Enter");
 
-    // The plugin closes and the rename lands host-side.
+    // The rename applies immediately (the plugin stays open showing it).
     w.wait_sessions("w1", "current session renamed", |names| {
         names == ["renamed-alpha"]
     });
@@ -547,13 +547,14 @@ fn rename_current_session_leaves_no_duplicate() {
     );
 }
 
-/// `gr` on a non-current (here: path-less orphan) session queues the rename,
-/// previews it with the `~` marker, and applies it when that session next
-/// becomes current -- without reverting afterwards.
+/// `gr` on a non-current session renames it **immediately** through the
+/// Zellij CLI -- no switch-in required. The list shows the new name right
+/// away, `zellij ls` agrees while we're still attached to a different
+/// session, and nothing reverts afterwards.
 #[test]
 #[ignore = "e2e: requires tmux + zellij; run via make e2e"]
-fn lazy_rename_applies_on_switch_in() {
-    let w = World::new("lazy");
+fn rename_other_session_applies_immediately() {
+    let w = World::new("eager");
     w.spawn("w1", "alpha");
     w.spawn("w2", "beta");
 
@@ -567,25 +568,29 @@ fn lazy_rename_applies_on_switch_in() {
     w.retype_rename("w1", "beta-two");
     w.key("w1", "Enter");
 
-    // Queued: plugin stays open, row previews the pending name.
-    w.wait_until("w1", "pending rename preview", |c| c.contains("~ beta-two"));
-
-    // Switch into it (still the default cursor row) and open the plugin
-    // there: the queued rename applies.
-    w.key("w1", "Enter");
-    w.wait_attached("w1", "beta");
-    w.open_plugin("w1");
-    w.wait_sessions("w1", "queued rename applied on switch-in", |names| {
+    // Applied eagerly: still attached to alpha, yet the rename already landed
+    // host-side and the row shows the new name.
+    w.wait_sessions("w1", "rename applied without switch-in", |names| {
         names.iter().any(|n| n == "beta-two") && !names.iter().any(|n| n == "beta")
+    });
+    w.wait_until("w1", "row shows the new name", |c| {
+        row_names(c).iter().any(|r| r == "beta-two")
     });
 
     sleep(SETTLE);
     let names = w.sessions();
     assert!(
         names.iter().any(|n| n == "beta-two") && !names.iter().any(|n| n == "beta"),
-        "lazy rename reverted: {names:?}"
+        "eager rename reverted: {names:?}"
     );
-    w.wait_until("w1", "renamed session pinned as current", |c| {
+
+    // Switching into the renamed session works by its new name. (The prompt
+    // left us in normal mode; beta-two is the default selected row, being the
+    // only non-current session.)
+    w.key("w1", "Enter");
+    sleep(Duration::from_millis(800));
+    w.open_plugin("w1");
+    w.wait_until("w1", "attached to the renamed session", |c| {
         c.contains("* beta-two")
     });
 }
@@ -669,8 +674,15 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
     w.open_plugin("w1");
     w.create_from_picker("w1", "AMRL austin", "AMRL:austinvilla-system");
 
-    // Rename the current (AMRL) session to AMRL/austinvilla-system1.
+    // Opening the plugin escalates the bare twin eagerly.
     w.open_plugin("w1");
+    w.wait_sessions("w1", "bare twin escalated", |names| {
+        names.iter().any(|n| n == "robocup-mj:austinvilla-system")
+            && !names.iter().any(|n| n == "austinvilla-system")
+    });
+
+    // Rename the current (AMRL) session to a custom name. Not a suffix of
+    // its path -> the name is now *fixed* (hands-off for the reconciler).
     w.key("w1", "Escape");
     w.key("w1", "k"); // up from the default row onto the pinned current row
     w.text("w1", "gr");
@@ -681,40 +693,28 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
             && !names.iter().any(|n| n == "AMRL:austinvilla-system")
     });
 
-    // "Create" the robocup directory again while its session still carries
-    // the bare basename: must switch into it, not make a second one.
-    w.open_plugin("w1");
-    w.create_from_picker("w1", "robocup austin", "austinvilla-system");
+    // With the AMRL twin now custom-named, the robocup session's qualified
+    // name is no longer strictly needed -- but Zellij refuses a CLI rename
+    // back to a name the session's server remembers carrying, so the
+    // reconciler tries once, parks the pair, and the name stays qualified
+    // (no retry storm, nothing reverts).
+    sleep(SETTLE);
+    let mut names = w.sessions();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "AMRL:austinvilla-system1".to_string(),
+            "alpha".to_string(),
+            "robocup-mj:austinvilla-system".to_string(),
+        ],
+        "unexpected names after the custom rename"
+    );
 
-    // Being inside it applies the queued dedup rename on the next plugin
-    // open, moving the session OFF its basename -- the state that used to
-    // fool the name-derived create/switch decision.
-    w.open_plugin("w1");
-    w.wait_sessions("w1", "robocup twin converged to qualified name", |names| {
-        names.iter().any(|n| n == "robocup-mj:austinvilla-system")
-            && !names.iter().any(|n| n == "austinvilla-system")
-    });
-
-    // Head back to the AMRL session, filtering to it first so the selection
-    // is deterministic regardless of row ordering churn. Attachment is
-    // verified via the plugin's pinned row: the shell env (and thus the
-    // wait_attached probe) is stale for renamed sessions.
-    w.text("w1", "system1");
-    w.wait_until("w1", "AMRL row filtered in", |c| {
-        row_names(c).iter().any(|r| r == "AMRL/austinvilla-system1")
-    });
-    w.key("w1", "Enter");
-    sleep(Duration::from_millis(800));
-    w.open_plugin("w1");
-    w.wait_until("w1", "attached to the renamed AMRL session", |c| {
-        c.contains("* AMRL/austinvilla-system1")
-    });
-
-    // Re-select the robocup directory once more: the only session backing it
-    // is now the *renamed* one, and selection must switch to it by its
-    // current name instead of spawning a bare-named duplicate. (Attachment
-    // again via the plugin's pinned row -- the target is a renamed session.)
-    w.key("w1", "Escape");
+    // Re-select the robocup directory: its session has been renamed since,
+    // but a live session backs the path, so this must SWITCH to it under
+    // whatever name it currently carries -- never spawn a duplicate.
+    // (The rename prompt left us in normal mode; `n` opens the picker.)
     w.key("w1", "n");
     w.wait_until("w1", "picker screen", |c| c.contains("New Session"));
     w.text("w1", "robocup austin");
@@ -723,9 +723,17 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
     });
     w.key("w1", "Enter");
     sleep(Duration::from_millis(800));
+
+    // Convergence-on-visit: now that the robocup session is current, the
+    // parked de-escalation applies through the native rename API (which
+    // Zellij doesn't gate), shrinking the name back to the bare basename.
     w.open_plugin("w1");
-    w.wait_until("w1", "attached to the renamed robocup session", |c| {
-        c.contains("* robocup-mj/austinvilla-system")
+    w.wait_sessions("w1", "de-escalation converges on visit", |names| {
+        names.iter().any(|n| n == "austinvilla-system")
+            && !names.iter().any(|n| n == "robocup-mj:austinvilla-system")
+    });
+    w.wait_until("w1", "attached to the robocup session", |c| {
+        c.contains("* austinvilla-system")
     });
     sleep(SETTLE);
 
@@ -736,7 +744,7 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
         vec![
             "AMRL:austinvilla-system1".to_string(),
             "alpha".to_string(),
-            "robocup-mj:austinvilla-system".to_string(),
+            "austinvilla-system".to_string(),
         ],
         "re-selecting the robocup directory duplicated its session"
     );

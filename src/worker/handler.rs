@@ -190,15 +190,14 @@ impl ZessionizerWorker {
         let result = self.get_storage().and_then(|storage| {
             let sessions = storage.get_all_sessions()?;
             let last_session = storage.get_last_session()?;
-            let pending_renames = storage.get_all_pending_renames()?;
             let rename_tombstones = storage.get_fresh_rename_tombstones()?;
-            Ok((sessions, last_session, pending_renames, rename_tombstones))
+            Ok((sessions, last_session, rename_tombstones))
         });
 
         Self::handle_db_result(
             "load sessions",
             result,
-            |(records, last_session, pending_renames, rename_tombstones)| {
+            |(records, last_session, rename_tombstones)| {
                 let sessions: Vec<(String, String)> = records
                     .into_iter()
                     .map(|r| (r.name, r.project_path))
@@ -206,14 +205,12 @@ impl ZessionizerWorker {
                 tracing::debug!(
                     session_count = sessions.len(),
                     last_session = ?last_session,
-                    pending_rename_count = pending_renames.len(),
                     tombstone_count = rename_tombstones.len(),
                     "sessions loaded from storage"
                 );
                 WorkerResponse::SessionsLoaded {
                     sessions,
                     last_session,
-                    pending_renames,
                     rename_tombstones,
                 }
             },
@@ -246,41 +243,15 @@ impl ZessionizerWorker {
         )
     }
 
-    /// Handles the `SetPendingRename` message (persist a custom session name).
-    fn handle_set_pending_rename(&mut self, key: &str, name: &str) -> WorkerResponse {
-        Self::handle_db_result(
-            "set pending rename",
-            self.get_storage()
-                .and_then(|storage| storage.set_pending_rename(key, name)),
-            |()| {
-                tracing::debug!(key = %key, name = %name, "pending rename queued");
-                WorkerResponse::SessionsSynced { count: 1 }
-            },
-        )
-    }
-
-    /// Handles the `ClearPendingRename` message (drop a stored custom name).
-    fn handle_clear_pending_rename(&mut self, key: &str) -> WorkerResponse {
-        Self::handle_db_result(
-            "clear pending rename",
-            self.get_storage()
-                .and_then(|storage| storage.clear_pending_rename(key)),
-            |()| {
-                tracing::debug!(key = %key, "pending rename cleared");
-                WorkerResponse::SessionsSynced { count: 1 }
-            },
-        )
-    }
-
-    /// Handles the `RecordRenameTombstone` message (a session was renamed away
-    /// from `name`).
-    fn handle_record_rename_tombstone(&mut self, name: &str) -> WorkerResponse {
+    /// Handles the `RecordRenameTombstone` message (a session was renamed from
+    /// `old` to `new`).
+    fn handle_record_rename_tombstone(&mut self, old: &str, new: &str) -> WorkerResponse {
         Self::handle_db_result(
             "record rename tombstone",
             self.get_storage()
-                .and_then(|storage| storage.record_rename_tombstone(name)),
+                .and_then(|storage| storage.record_rename_tombstone(old, new)),
             |()| {
-                tracing::debug!(name = %name, "rename tombstone recorded");
+                tracing::debug!(old = %old, new = %new, "rename tombstone recorded");
                 WorkerResponse::SessionsSynced { count: 1 }
             },
         )
@@ -306,8 +277,6 @@ impl ZessionizerWorker {
             | WorkerMessage::LoadSessions { trace_context, .. }
             | WorkerMessage::RecordSession { trace_context, .. }
             | WorkerMessage::SetLastSession { trace_context, .. }
-            | WorkerMessage::SetPendingRename { trace_context, .. }
-            | WorkerMessage::ClearPendingRename { trace_context, .. }
             | WorkerMessage::RecordRenameTombstone { trace_context, .. } => trace_context,
         }
         .as_ref()?;
@@ -360,14 +329,8 @@ impl ZessionizerWorker {
 
             WorkerMessage::SetLastSession { name, .. } => self.handle_set_last_session(&name),
 
-            WorkerMessage::SetPendingRename { key, name, .. } => {
-                self.handle_set_pending_rename(&key, &name)
-            }
-
-            WorkerMessage::ClearPendingRename { key, .. } => self.handle_clear_pending_rename(&key),
-
-            WorkerMessage::RecordRenameTombstone { name, .. } => {
-                self.handle_record_rename_tombstone(&name)
+            WorkerMessage::RecordRenameTombstone { old, new, .. } => {
+                self.handle_record_rename_tombstone(&old, &new)
             }
         }
     }
@@ -378,7 +341,7 @@ impl ZessionizerWorker {
 ///
 /// The worker thread's cold start can take long enough that the plugin's 1s
 /// timer fallback un-gates the "loading" frame first, exposing a pathless,
-/// unsorted session list (and delaying any lazy rename until the worker
+/// unsorted session list (and delaying name reconciliation until the worker
 /// responds). The plugin calls this at open -- on the main thread, where the
 /// same storage file is mounted -- to prime its state immediately; the worker's
 /// own load responses arrive later and reconcile.
@@ -403,7 +366,6 @@ pub fn read_snapshot() -> Result<(WorkerResponse, WorkerResponse)> {
         .map(|r| (r.name, r.project_path))
         .collect();
     let last_session = storage.get_last_session()?;
-    let pending_renames = storage.get_all_pending_renames()?;
     let rename_tombstones = storage.get_fresh_rename_tombstones()?;
 
     Ok((
@@ -411,7 +373,6 @@ pub fn read_snapshot() -> Result<(WorkerResponse, WorkerResponse)> {
         WorkerResponse::SessionsLoaded {
             sessions,
             last_session,
-            pending_renames,
             rename_tombstones,
         },
     ))

@@ -21,7 +21,6 @@ config block ([below](#overriding-the-theme)).
      * current-session   ~/Desktop/x           ← * marker: active_session_fg
     ─────────────────────────────────          ← separator
      dotfiles            ~/Projects/config     ← selected row: selection_fg on selection_bg
-     ~ pending-rename    ~/Projects/x          ← ~ marker: active_session_fg
      zessionizer         ~/Projects/zess…      ← text_normal; fuzzy-match chars:
                                                   match_highlight_fg on match_highlight_bg
    ─────────────────────────────────────       ← border
@@ -45,7 +44,7 @@ itself, dark-hue shown):
 | Search box border (and help box) | `frame_selected` → `base` | `green` |
 | Fuzzy-match highlight text | `text_unselected` → `background` | `black` |
 | Fuzzy-match highlight background | `text_unselected` → `emphasis_0` | `orange` |
-| Row markers (`*` current, `~` pending rename) | `text_unselected` → `emphasis_0` | `orange` |
+| Row marker (`*` current session) | `text_unselected` → `emphasis_0` | `orange` |
 | Empty-state / loading message | `text_unselected` → `emphasis_1` | `cyan` |
 | Mode badge text | `ribbon_selected` → `base` | `black` |
 | NORMAL badge background | `ribbon_selected` → `background` | `green` |

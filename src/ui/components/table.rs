@@ -67,7 +67,7 @@ pub fn render_table_rows(row: usize, items: &[DisplayItem], theme: &Theme, cols:
 /// ```
 ///
 /// Every row starts with a fixed 2-char marker column (`* ` current session,
-/// `~ ` pending rename, spaces otherwise) so names align across rows.
+/// spaces otherwise) so names align across rows.
 ///
 /// # Styling Precedence
 ///
@@ -88,16 +88,9 @@ fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) 
         print!("{}", Theme::fg(theme.colors.text_normal));
     }
 
-    // Fixed-width marker column: "* " for the current session, "~ " for a
-    // queued (pending) rename, spaces otherwise -- so names align across rows.
-    // The markers are mutually exclusive (a current row never shows pending).
-    let indicator = if item.is_current_session {
-        "* "
-    } else if item.is_pending_rename {
-        "~ "
-    } else {
-        "  "
-    };
+    // Fixed-width marker column: "* " for the current session, spaces
+    // otherwise -- so names align across rows.
+    let indicator = if item.is_current_session { "* " } else { "  " };
     print!("{}", Theme::fg(theme.colors.active_session_fg));
     print!("{indicator}");
     if item.is_selected {

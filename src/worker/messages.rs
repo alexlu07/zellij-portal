@@ -99,9 +99,7 @@ worker_message_builders! {
     load_sessions(LoadSessions {}),
     record_session(RecordSession { name: String, project_path: String }),
     set_last_session(SetLastSession { name: String }),
-    set_pending_rename(SetPendingRename { key: String, name: String }),
-    clear_pending_rename(ClearPendingRename { key: String }),
-    record_rename_tombstone(RecordRenameTombstone { name: String }),
+    record_rename_tombstone(RecordRenameTombstone { old: String, new: String }),
 }
 
 /// Messages sent from the main thread to the worker thread.
@@ -183,38 +181,15 @@ pub enum WorkerMessage {
         trace_context: Option<TraceContext>,
     },
 
-    /// Persist a custom session name under its identity key, applied lazily
-    /// when that session next becomes current.
-    SetPendingRename {
-        /// The session's identity: the directory it was opened against, or its
-        /// current name for path-less orphans.
-        key: String,
-
-        /// Desired display label (slash form; normalized to `:` at apply time).
-        name: String,
-
-        /// Trace context for linking spans across threads.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        trace_context: Option<TraceContext>,
-    },
-
-    /// Drop the custom name stored under `key` (killed session, or an orphan's
-    /// consumed name-keyed entry).
-    ClearPendingRename {
-        /// Identity key whose custom name should be cleared.
-        key: String,
-
-        /// Trace context for linking spans across threads.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        trace_context: Option<TraceContext>,
-    },
-
-    /// Record that a session was just renamed away from `name`, so phantom
-    /// rows for the old name (Zellij's peer cache lags a rename by a few
-    /// seconds) can be suppressed across plugin instances.
+    /// Record that a session was just renamed from `old` to `new`, so a fresh
+    /// plugin instance opening while Zellij's peer cache still reports the old
+    /// name (it lags a rename by a few seconds) can map it to the new one.
     RecordRenameTombstone {
-        /// The old session name that was renamed away.
-        name: String,
+        /// The session name that was renamed away.
+        old: String,
+
+        /// The name it was renamed to.
+        new: String,
 
         /// Trace context for linking spans across threads.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,13 +238,9 @@ pub enum WorkerResponse {
         /// The most recently switched-away-from session name, if any.
         last_session: Option<String>,
 
-        /// Stored custom names as `(identity_key, display_label)` pairs, where
-        /// the key is a directory path or an orphan's session name.
-        pending_renames: Vec<(String, String)>,
-
-        /// Old session names with a fresh rename tombstone: rows under these
-        /// names are Zellij peer-cache phantoms and are suppressed.
-        rename_tombstones: Vec<String>,
+        /// Fresh rename redirects as `(old_name, new_name)` pairs: Zellij's
+        /// peer cache may still report these sessions under their old names.
+        rename_tombstones: Vec<(String, String)>,
     },
 
     /// An error occurred during the worker operation.

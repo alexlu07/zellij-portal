@@ -80,10 +80,6 @@ pub struct DisplayItem {
     /// Whether this is the current active session.
     pub is_current_session: bool,
 
-    /// Whether this session has a queued (not-yet-applied) rename. Rendered with
-    /// a distinct marker so the previewed name is clearly pending.
-    pub is_pending_rename: bool,
-
     /// Whether to render a dim horizontal rule above this row (used to set the
     /// pinned current session apart from the results below it).
     pub gap_before: bool,

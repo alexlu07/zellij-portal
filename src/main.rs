@@ -303,8 +303,9 @@ impl ZellijPlugin for State {
                     None => return false,
                 }
             }
-            zellij_tile::prelude::Event::RunCommandResult(exit_code, stdout, stderr, _context) => {
-                self.map_command_result_event(exit_code, stdout, stderr)
+            zellij_tile::prelude::Event::RunCommandResult(exit_code, stdout, stderr, context) => {
+                Self::map_rename_result_event(exit_code, &stderr, &context)
+                    .unwrap_or_else(|| self.map_command_result_event(exit_code, stdout, stderr))
             }
             zellij_tile::prelude::Event::SessionUpdate(session_infos, _resurrectable_sessions) => {
                 // Subscription-emitted: possibly partial (non-authoritative).
@@ -347,21 +348,10 @@ impl ZellijPlugin for State {
                     should_render = should_render,
                     "event handled successfully"
                 );
-                // A switch/create/close tears the plugin down; don't try to
-                // rename the session we're leaving on the way out.
-                let leaving = actions.iter().any(|a| {
-                    matches!(
-                        a,
-                        Action::SwitchSession { .. }
-                            | Action::CreateSession { .. }
-                            | Action::CloseFocus
-                    )
-                });
                 for a in actions {
                     self.execute_action(&a);
                 }
-                let renamed = !leaving && self.maybe_rename_current();
-                should_render || renamed
+                should_render
             }
             Err(e) => {
                 tracing::debug!(error = %e, "error handling event");
@@ -417,45 +407,6 @@ impl State {
 
             run_command(&["sh", "-c", &script], BTreeMap::new());
         }
-    }
-
-    /// Applies any pending lazy rename to the current session (gated by the
-    /// `lazy_rename` master switch inside [`pending_current_rename`]): either a
-    /// queued custom override (from `gr` on this session while it was
-    /// non-current) or duplicate auto-disambiguation. Idempotent and
-    /// self-terminating: once applied, there's nothing left to do.
-    ///
-    /// Returns whether a re-render is warranted.
-    fn maybe_rename_current(&mut self) -> bool {
-        let Some(r) = self.app.pending_current_rename() else {
-            return false;
-        };
-
-        tracing::debug!(old = %r.old, new = %r.new, "renaming current session");
-        rename_session(&r.new);
-        // Re-key in-memory references before Zellij's next SessionUpdate (which
-        // carries the new name) so the path record isn't pruned as "dead".
-        // (This also tombstones the old name in memory; persist it below so a
-        // subsequent instance suppresses the peer-cache phantom too.)
-        self.app.apply_current_rename(&r.old, &r.new);
-        self.post_worker_message(&WorkerMessage::record_rename_tombstone(r.old.clone()));
-        if r.path.is_empty() {
-            // Orphan: its custom name is keyed by session name, so re-key the
-            // persisted entry from the old name to the new one (the in-memory
-            // old-keyed copy stays for stale-update display continuity).
-            self.post_worker_message(&WorkerMessage::clear_pending_rename(r.old.clone()));
-            if let Some(label) = self.app.pending_renames.get(&r.new).cloned() {
-                self.post_worker_message(&WorkerMessage::set_pending_rename(r.new.clone(), label));
-            }
-        } else {
-            // Drop the now-stale old name->path record and persist the new one.
-            // The path-keyed custom name is intentionally *kept* so it keeps
-            // suppressing duplicate auto-disambiguation (it's idempotent once
-            // the name matches).
-            self.post_worker_message(&WorkerMessage::remove_sessions(vec![r.old.clone()]));
-            self.post_worker_message(&WorkerMessage::record_session(r.new, r.path));
-        }
-        true
     }
 
     /// Gets a string name for a Zellij event for logging purposes.
@@ -545,7 +496,10 @@ impl State {
                 // straight through the handler so the full session list is shown
                 // immediately on open, instead of flashing "only my own session"
                 // until the first timer tick ~1s later.
-                let rendered = match get_session_list() {
+                // The handler reconciles names on every authoritative
+                // snapshot, so any needed escalation/de-escalation is issued
+                // as part of this dispatch.
+                match get_session_list() {
                     Ok(snapshot) => {
                         let event = Self::map_session_update_event(&snapshot.live_sessions, true);
                         self.dispatch(&event)
@@ -554,13 +508,7 @@ impl State {
                         tracing::debug!(error = %e, "initial get_session_list failed; falling back to timer refresh");
                         false
                     }
-                };
-
-                // With paths and custom names primed above, a rename queued for
-                // this session applies right now instead of waiting on the
-                // worker round trip.
-                let renamed = self.maybe_rename_current();
-                rendered || renamed
+                }
             }
             PermissionStatus::Denied => {
                 tracing::warn!("permissions denied - plugin functionality limited");
@@ -605,6 +553,33 @@ impl State {
             tracing::debug!(message_name = %message, "ignoring custom message with unknown name");
             None
         }
+    }
+
+    /// Maps a `RunCommandResult` carrying a CLI-rename context (see
+    /// `Action::RenameSessionCli`) to `Event::RenameCompleted`, or `None` when
+    /// the result belongs to something else (a filesystem scan).
+    fn map_rename_result_event(
+        exit_code: Option<i32>,
+        stderr: &[u8],
+        context: &BTreeMap<String, String>,
+    ) -> Option<Event> {
+        if context.get("purpose").map(String::as_str) != Some("rename") {
+            return None;
+        }
+        let old = context.get("old")?.clone();
+        let new = context.get("new")?.clone();
+        let auto = context.get("auto").map(String::as_str) == Some("true");
+        let success = exit_code == Some(0);
+        if !success {
+            let error = String::from_utf8_lossy(stderr);
+            tracing::warn!(old = %old, new = %new, exit_code = ?exit_code, error = %error, "CLI rename failed");
+        }
+        Some(Event::RenameCompleted {
+            old,
+            new,
+            success,
+            auto,
+        })
     }
 
     /// Maps run command result events to application events.
@@ -782,11 +757,35 @@ impl State {
                 tracing::debug!(session = %name, "killing session");
                 let _ = kill_sessions(&[name]);
             }
-            Action::RenameSession { ref name } => {
-                // Zellij renames only the current session; the handler only emits
-                // this when the rename target is the current session.
+            Action::RenameCurrentSession { ref name } => {
+                // Zellij's native API renames only the current session; the
+                // handler emits this variant exactly for that case.
                 tracing::debug!(session = %name, "renaming current session");
                 rename_session(name);
+            }
+            Action::RenameSessionCli {
+                ref old,
+                ref new,
+                auto,
+            } => {
+                // Any other session is renamed eagerly through the Zellij CLI
+                // (the plugin API has no rename-by-name). The context routes
+                // the async result back as `Event::RenameCompleted`; the
+                // handler has already validated `new` against live names --
+                // Zellij itself doesn't, and a collision clobbers the target
+                // session's socket.
+                tracing::debug!(old = %old, new = %new, "renaming session via zellij CLI");
+                let context: BTreeMap<String, String> = [
+                    ("purpose".to_string(), "rename".to_string()),
+                    ("old".to_string(), old.clone()),
+                    ("new".to_string(), new.clone()),
+                    ("auto".to_string(), auto.to_string()),
+                ]
+                .into();
+                run_command(
+                    &["zellij", "--session", old, "action", "rename-session", new],
+                    context,
+                );
             }
             Action::PostToWorker(ref message) => {
                 tracing::debug!(message = ?message, "posting message to worker");

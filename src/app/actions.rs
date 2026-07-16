@@ -79,14 +79,30 @@ pub enum Action {
         name: String,
     },
 
-    /// Renames the **current** session (the one running the plugin).
-    ///
-    /// Zellij's `rename_session` only renames the current session, so this is
-    /// only emitted when the rename target is the current session. Renames of
-    /// other sessions are deferred via [`WorkerMessage::set_pending_rename`] and
-    /// applied lazily when that session next becomes current.
-    RenameSession {
+    /// Renames the **current** session via the native `rename_session` API
+    /// (which only targets the current session, but is synchronous and cannot
+    /// meaningfully fail).
+    RenameCurrentSession {
         /// The new (slash-free) real session name.
         name: String,
+    },
+
+    /// Renames any **other** live session eagerly via the Zellij CLI:
+    /// `zellij --session <old> action rename-session <new>`, spawned host-side
+    /// through `run_command`. The outcome comes back asynchronously as
+    /// `Event::RenameCompleted` (the in-memory state is updated optimistically
+    /// when this action is issued, and reverted on failure).
+    ///
+    /// The emitter **must** have validated that `new` doesn't collide with a
+    /// live session: Zellij does not check, and a colliding rename silently
+    /// clobbers the other session's socket.
+    RenameSessionCli {
+        /// The session's current name (the CLI target).
+        old: String,
+        /// The name to rename it to.
+        new: String,
+        /// Whether the reconciler issued this rename (vs. the user's `gr`
+        /// prompt); echoed back on `Event::RenameCompleted`.
+        auto: bool,
     },
 }

@@ -265,9 +265,33 @@ touch /path/to/your/project/.zessionizer
 
 When you select a project:
 
-- Zessionizer checks if a session with that name exists
+- Zessionizer checks if a live session is backed by that directory (by path,
+  not by name -- renames don't fool it)
 - If yes: switches to the existing session
 - If no: creates a new session with the working directory set to the project path
+
+### Session Naming
+
+Sessions the plugin creates are named by their directory basename, qualified
+with parent components only as far as needed to stay unambiguous (`foo` while
+it's alone; `Projects:foo` vs `Code:foo` once two directories named `foo` have
+sessions). Zellij forbids `/` in session names, so qualified names use `:`;
+the list renders them with `/` for readability.
+
+Names are kept **minimal at all times** by eager renames: opening a second
+`foo` immediately renames the first session to its qualified form (via
+`zellij action rename-session` for non-current sessions), and killing a twin
+shrinks the survivor back. Only *managed* names -- names that equal a trailing
+part of the session's own directory path -- are ever touched. A name you chose
+yourself with `gr` (or any session renamed outside the plugin, or started
+without a directory) is never auto-renamed; other names escalate around it.
+
+`gr` renames any session immediately, current or not. Typed `/` becomes `:`.
+
+One Zellij quirk: a session's server remembers every name that session has
+carried and refuses a CLI rename back to one. When that happens the plugin
+parks the rename instead of retrying; the name still converges the next time
+you're inside that session (the current-session rename API isn't gated).
 
 ## Development
 
