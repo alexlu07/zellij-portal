@@ -40,6 +40,6 @@ pub mod state;
 
 pub use actions::Action;
 pub use editor::{EditorMode, KeyCode, KeyPress, LineEditor};
-pub use handler::{handle_event, Event};
+pub use handler::{handle_event, Event, RenameOutcome};
 pub use modes::Screen;
 pub use state::AppState;

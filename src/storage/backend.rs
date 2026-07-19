@@ -142,7 +142,10 @@ pub trait Storage: Send {
     /// Returns an error if the write fails.
     fn record_rename_tombstone(&mut self, old: &str, new: &str) -> Result<()>;
 
-    /// Returns the still-fresh rename tombstones as `(old, new)` name pairs.
+    /// Returns the still-fresh rename tombstones as `(old, new)` name pairs,
+    /// **oldest-first**. The order is load-bearing: replayed with path
+    /// compression, the newest direction of a rename-and-back pair wins
+    /// instead of forming a cycle.
     ///
     /// # Errors
     ///

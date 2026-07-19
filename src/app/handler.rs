@@ -52,17 +52,17 @@ pub enum Event {
     /// Reports the outcome of an eager CLI rename (`zellij --session <old>
     /// action rename-session <new>` issued via `run_command`). The rename was
     /// already applied optimistically to in-memory state when it was issued;
-    /// success persists it, failure reverts it.
+    /// success persists it, a refusal reverts it.
     RenameCompleted {
         /// The session name the rename was issued against.
         old: String,
         /// The name it was renamed to.
         new: String,
-        /// Whether the CLI command exited successfully.
-        success: bool,
+        /// How the CLI attempt ended (see [`RenameOutcome`]).
+        outcome: RenameOutcome,
         /// Whether the rename was issued by the reconciler (`true`) or typed
-        /// by the user in the `gr` prompt (`false`). Failed manual renames
-        /// are queued for retry (`AppState::pending_manual_renames`); failed
+        /// by the user in the `gr` prompt (`false`). Refused manual renames
+        /// are queued for retry (`AppState::pending_manual_renames`); refused
         /// auto renames regenerate from the reconciler on the next snapshot.
         auto: bool,
     },
@@ -88,6 +88,22 @@ pub enum Event {
 
     /// Wraps a response from the background worker thread.
     WorkerResponse(WorkerResponse),
+}
+
+/// How a CLI rename attempt ended, parsed from the `zellij` CLI's exit code
+/// and stderr (in `main.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameOutcome {
+    /// Exit 0: the rename landed.
+    Applied,
+    /// "A session by this name already exists" (or the resurrectable-session
+    /// variant): Zellij's ghost-name cache refusal. Revert, flush, retry.
+    Refused,
+    /// "Session '<old>' not found": the session was renamed or killed out
+    /// from under us before the CLI ran. Not a name conflict -- the next
+    /// authoritative snapshot is ground truth, so the optimistic state
+    /// stands and nothing is retried or counted as a failure.
+    SourceGone,
 }
 
 /// Processes an event, mutates application state, and returns actions to execute.
@@ -176,17 +192,29 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
         Event::RenameCompleted {
             old,
             new,
-            success,
+            outcome,
             auto,
-        } => {
-            if *success {
+        } => match outcome {
+            RenameOutcome::Applied => {
                 // The in-memory state was updated when the rename was issued;
                 // now that it stuck, persist the re-keyed records and the
                 // redirect tombstone (so a fresh instance opening within the
                 // stale window also maps the old name to the new one).
                 state.rename_failures.remove(&(old.clone(), new.clone()));
                 Ok((false, persist_rename_actions(state, old, new)))
-            } else {
+            }
+            RenameOutcome::SourceGone => {
+                // `old` no longer names a session -- it was renamed or killed
+                // out from under us before the CLI ran. Not a name conflict:
+                // reverting would mis-key the optimistic state (the rename
+                // may well have been applied by someone else), and counting
+                // it as a refusal would fire a cache flush at a dead name.
+                // Leave the optimistic state alone; the next authoritative
+                // snapshot is ground truth either way.
+                tracing::info!(old = %old, new = %new, auto = auto, "CLI rename target gone; leaving state to the next snapshot");
+                Ok((false, vec![]))
+            }
+            RenameOutcome::Refused => {
                 // Zellij refused -- almost always its ghost-name cache leak
                 // (see `AppState::rename_failures`). Revert the optimistic
                 // state, flush the target server's cache on the first
@@ -221,7 +249,7 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
                 }
                 Ok((true, actions))
             }
-        }
+        },
         Event::ProjectsScanned { directories } => {
             tracing::debug!(
                 directories_found = directories.len(),
@@ -489,10 +517,9 @@ fn retry_manual_renames(state: &mut AppState) -> Vec<Action> {
 
 /// Resets the view, then returns the close action.
 ///
-/// The plugin is kept warm (hidden, not destroyed) between opens, and
-/// `LaunchOrFocusPlugin` focus doesn't reliably emit a visibility event, so we
-/// reset *before* hiding -- the hidden instance then already holds a fresh
-/// launch state for the next open.
+/// The runtime destroys the instance on `CloseFocus` (`close_self()` in
+/// `main.rs` -- every open starts a fresh instance); the reset is
+/// belt-and-braces for harnesses that keep the state alive across the action.
 fn close_plugin(state: &mut AppState) -> Action {
     state.reset_view();
     Action::CloseFocus
@@ -731,13 +758,23 @@ fn handle_worker_response(
             last_session,
             rename_tombstones,
         } => {
+            let first_load = !state.sessions_loaded;
             state.sessions_loaded = true;
             state.last_session.clone_from(last_session);
             // Fresh redirect tombstones: a previous instance renamed these,
             // and Zellij's peer cache may still report the old names as live
-            // sessions; incoming updates map them to the new names.
-            for (old, new) in rename_tombstones {
-                state.renamed.insert(old.clone(), new.clone());
+            // sessions; incoming updates map them to the new names. They
+            // arrive oldest-first and are replayed with path compression, so
+            // a rename-and-back pair collapses to the newest direction
+            // instead of forming a cycle (which would hide the live session
+            // behind a phantom old name). Replayed only on the instance's
+            // FIRST sessions load: the worker's async response repeats the
+            // snapshot read, and replaying stale tombstones over redirects
+            // created live since then could flip one backwards.
+            if first_load {
+                for (old, new) in rename_tombstones {
+                    state.record_redirect(old, new);
+                }
             }
             // Adopt every recorded path; rows are only ever built from
             // `active_sessions`, so stale records for dead sessions are
@@ -1378,7 +1415,7 @@ mod tests {
             &Event::RenameCompleted {
                 old: "other".to_string(),
                 new: "fancy".to_string(),
-                success: true,
+                outcome: RenameOutcome::Applied,
                 auto: false,
             },
         )
@@ -1406,7 +1443,7 @@ mod tests {
         let refusal = Event::RenameCompleted {
             old: "Projects:foo".to_string(),
             new: "foo".to_string(),
-            success: false,
+            outcome: RenameOutcome::Refused,
             auto: true,
         };
 
@@ -1469,7 +1506,7 @@ mod tests {
             &Event::RenameCompleted {
                 old: "other".to_string(),
                 new: "fancy".to_string(),
-                success: false,
+                outcome: RenameOutcome::Refused,
                 auto: false,
             },
         )
@@ -1506,12 +1543,159 @@ mod tests {
             &Event::RenameCompleted {
                 old: "other".to_string(),
                 new: "fancy".to_string(),
-                success: true,
+                outcome: RenameOutcome::Applied,
                 auto: false,
             },
         )
         .unwrap();
         assert_eq!(state.rename_attempts("other", "fancy"), 0);
+    }
+
+    #[test]
+    fn cycled_tombstones_never_hide_a_live_session() {
+        // The kill-and-readd sequence: an escalation (av -> robocup-mj:av)
+        // followed by the kill's de-escalation (robocup-mj:av -> av) leaves
+        // fresh tombstones in BOTH directions. A fresh instance loading them
+        // (oldest-first) must keep the live bare survivor visible. Resolving
+        // the cycle the wrong way maps it to a phantom qualified row -- and
+        // the reconciler then tries to de-escalate the current twin onto the
+        // live session it can no longer see.
+        let mut state = empty_state();
+        handle_event(
+            &mut state,
+            &Event::WorkerResponse(WorkerResponse::SessionsLoaded {
+                sessions: vec![
+                    (
+                        "austinvilla-system".to_string(),
+                        "~/P/robocup-mj/austinvilla-system".to_string(),
+                    ),
+                    (
+                        "AMRL:austinvilla-system".to_string(),
+                        "~/P/AMRL/austinvilla-system".to_string(),
+                    ),
+                ],
+                last_session: Some("main".to_string()),
+                rename_tombstones: vec![
+                    (
+                        "austinvilla-system".to_string(),
+                        "robocup-mj:austinvilla-system".to_string(),
+                    ),
+                    (
+                        "robocup-mj:austinvilla-system".to_string(),
+                        "austinvilla-system".to_string(),
+                    ),
+                ],
+            }),
+        )
+        .unwrap();
+
+        let (_, actions) = handle_event(
+            &mut state,
+            &Event::SessionUpdate {
+                active_sessions: HashSet::from([
+                    "main".to_string(),
+                    "austinvilla-system".to_string(),
+                    "AMRL:austinvilla-system".to_string(),
+                ]),
+                current_session: Some("AMRL:austinvilla-system".to_string()),
+                authoritative: true,
+            },
+        )
+        .unwrap();
+
+        // The live bare survivor was seen under its real name, so convergence
+        // escalates IT (a CLI rename, already applied optimistically by the
+        // time handle_event returns). Resolving the cycle the wrong way
+        // instead hides the survivor and de-escalates the *current* session
+        // onto it -- a native rename Zellij would not validate.
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::RenameSessionCli { old, new, .. }
+                    if old == "austinvilla-system" && new == "robocup-mj:austinvilla-system"
+            )),
+            "expected escalation of the bare survivor, got {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::RenameCurrentSession { .. })),
+            "current session must not be renamed onto the live survivor: {actions:?}"
+        );
+        // The optimistic escalation re-keyed the survivor's path record.
+        assert_eq!(
+            state
+                .session_paths
+                .get("robocup-mj:austinvilla-system")
+                .map(String::as_str),
+            Some("~/P/robocup-mj/austinvilla-system")
+        );
+    }
+
+    #[test]
+    fn tombstones_replay_only_on_first_sessions_load() {
+        // The worker's async SessionsLoaded repeats the startup snapshot
+        // read; replaying its (by then stale) tombstones over redirects
+        // created live since would flip one backwards.
+        let mut state = empty_state();
+        let loaded = |tombs: Vec<(String, String)>| {
+            Event::WorkerResponse(WorkerResponse::SessionsLoaded {
+                sessions: vec![],
+                last_session: None,
+                rename_tombstones: tombs,
+            })
+        };
+
+        handle_event(
+            &mut state,
+            &loaded(vec![("a".to_string(), "b".to_string())]),
+        )
+        .unwrap();
+        assert_eq!(state.renamed.get("a").map(String::as_str), Some("b"));
+
+        // A live rename supersedes the tombstone (path compression)...
+        state.apply_rename("b", "c");
+        assert_eq!(state.renamed.get("a").map(String::as_str), Some("c"));
+
+        // ...and the repeated load must not resurrect the stale direction.
+        handle_event(
+            &mut state,
+            &loaded(vec![("a".to_string(), "b".to_string())]),
+        )
+        .unwrap();
+        assert_eq!(state.renamed.get("a").map(String::as_str), Some("c"));
+    }
+
+    #[test]
+    fn rename_source_gone_keeps_optimistic_state() {
+        // "Session not found" is not a name conflict: the session was
+        // renamed or killed before the CLI ran. Reverting would mis-key the
+        // records, and counting it as a refusal would flush/park for
+        // nothing -- the next authoritative snapshot settles reality.
+        let mut state = empty_state();
+        state.active_sessions.insert("cur".to_string());
+        state.active_sessions.insert("other".to_string());
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+        state.apply_rename("other", "fancy");
+
+        let (_, actions) = handle_event(
+            &mut state,
+            &Event::RenameCompleted {
+                old: "other".to_string(),
+                new: "fancy".to_string(),
+                outcome: RenameOutcome::SourceGone,
+                auto: false,
+            },
+        )
+        .unwrap();
+
+        assert!(actions.is_empty(), "unexpected actions: {actions:?}");
+        assert!(state.active_sessions.contains("fancy"));
+        assert!(!state.active_sessions.contains("other"));
+        assert!(state.pending_manual_renames.is_empty());
+        assert_eq!(state.rename_attempts("other", "fancy"), 0);
+        assert!(state.hint.is_none());
     }
 
     #[test]
@@ -1529,7 +1713,7 @@ mod tests {
             &Event::RenameCompleted {
                 old: "other".to_string(),
                 new: "fancy".to_string(),
-                success: false,
+                outcome: RenameOutcome::Refused,
                 auto: false,
             },
         )

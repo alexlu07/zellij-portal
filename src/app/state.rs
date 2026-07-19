@@ -61,6 +61,17 @@ pub struct AppState {
     /// Zero-based index of selected project within `filtered_projects`.
     pub selected_index: usize,
 
+    /// Whether the user has explicitly moved the cursor (`j`/`k`/arrows)
+    /// since the last selection reset.
+    ///
+    /// Re-filters preserve the selection by row *identity* so a navigated-to
+    /// row isn't yanked away when the list re-sorts underneath (a rename
+    /// lands, a session appears). But a cursor still sitting on the default
+    /// row was never *chosen* -- preserving it would drag the cursor off the
+    /// top whenever churn reorders the rows. Only a user-moved cursor is
+    /// identity-preserved; otherwise re-filters reset to the default row.
+    pub user_moved_selection: bool,
+
     /// The row the cursor *defaults* to (on reset / re-filter).
     ///
     /// On the Sessions screen the current session is pinned at index 0 and
@@ -206,6 +217,7 @@ impl AppState {
             projects,
             filtered_projects: vec![],
             selected_index: 0,
+            user_moved_selection: false,
             selectable_start: 0,
             editor: LineEditor::new(),
             screen: Screen::Sessions,
@@ -258,6 +270,7 @@ impl AppState {
         if len == 0 {
             return;
         }
+        self.user_moved_selection = true;
         self.selected_index = if self.selected_index >= len - 1 {
             0
         } else {
@@ -274,6 +287,7 @@ impl AppState {
         if len == 0 {
             return;
         }
+        self.user_moved_selection = true;
         self.selected_index = if self.selected_index == 0 {
             len - 1
         } else {
@@ -583,25 +597,23 @@ impl AppState {
             Screen::Picker => (self.filter_directories(&tokens, matcher.as_ref()), 0),
         };
 
-        // Preserve the selection by *identity*, not index: when the current
-        // session gets pinned above the highlighted row (it can arrive a beat
-        // later than the rest on a fresh session), the cursor follows its row
-        // down instead of landing on the pinned current session. If the
-        // previously selected row is gone (or this is the first population), fall
-        // back to the default (first non-current row). Query-change callers run
-        // `reset_selection` afterwards for the usual telescope jump-to-top.
-        //
-        // Only restore when the old list actually had selectable rows, though:
-        // on a cold open Zellij's first session update can carry *only* the
-        // current session, force-clamping the cursor onto the pinned row -- that
-        // position was never chosen and must not be preserved once real rows
-        // arrive.
-        let prev_key = if self.filtered_projects.len() > self.selectable_start {
-            self.selected_project()
-                .map(|p| Self::row_key(p).to_string())
-        } else {
-            None
-        };
+        // Preserve the selection by *identity*, not index -- but only when the
+        // user has explicitly navigated to it. A navigated-to row must not be
+        // yanked out from under the cursor when the list re-sorts (a rename
+        // lands, the current session gets pinned a beat late, a session
+        // appears). A cursor still on the default row was never *chosen*,
+        // though: preserving it would drag the cursor off the top whenever
+        // background churn reorders the rows. If the navigated-to row is gone,
+        // fall back to the default (first non-current row). Query-change
+        // callers run `reset_selection` afterwards for the usual telescope
+        // jump-to-top.
+        let prev_key =
+            if self.user_moved_selection && self.filtered_projects.len() > self.selectable_start {
+                self.selected_project()
+                    .map(|p| Self::row_key(p).to_string())
+            } else {
+                None
+            };
         self.filtered_projects = filtered;
         self.selectable_start = selectable_start;
         match prev_key.and_then(|key| {
@@ -626,6 +638,7 @@ impl AppState {
     /// Called when the query changes (telescope-style: each edit jumps the
     /// highlight back to the best match) and on screen switches.
     pub fn reset_selection(&mut self) {
+        self.user_moved_selection = false;
         self.selected_index = if self.filtered_projects.is_empty() {
             0
         } else {
@@ -690,13 +703,7 @@ impl AppState {
         if let Some(path) = self.session_paths.remove(old) {
             self.session_paths.insert(new.to_string(), path);
         }
-        for target in self.renamed.values_mut() {
-            if target == old {
-                new.clone_into(target);
-            }
-        }
-        self.renamed.insert(old.to_string(), new.to_string());
-        self.renamed.retain(|k, v| k != v);
+        self.record_redirect(old, new);
         if self.active_sessions.remove(old) {
             self.active_sessions.insert(new.to_string());
         }
@@ -707,6 +714,25 @@ impl AppState {
             self.last_session = Some(new.to_string());
         }
         self.apply_search_filter();
+    }
+
+    /// Adds a rename redirect `old` -> `new` with path compression: existing
+    /// redirects pointing *to* `old` are rewritten to point to `new`, and
+    /// identity redirects are dropped. Keeps [`renamed`](Self::renamed)
+    /// single-hop, and makes a later opposite redirect *cancel* an earlier one
+    /// instead of forming a cycle -- which is why persisted tombstones must be
+    /// replayed through this in **oldest-first order**: an `A -> B` followed
+    /// by `B -> A` collapses to just `B -> A` (the newest direction wins), so
+    /// a live session that has reclaimed a former name is never mapped away
+    /// into a phantom.
+    pub fn record_redirect(&mut self, old: &str, new: &str) {
+        for target in self.renamed.values_mut() {
+            if target == old {
+                new.clone_into(target);
+            }
+        }
+        self.renamed.insert(old.to_string(), new.to_string());
+        self.renamed.retain(|k, v| k != v);
     }
 
     /// Computes a renderable UI view model from current state and terminal dimensions.
@@ -1186,6 +1212,67 @@ mod tests {
     }
 
     #[test]
+    fn record_redirect_replay_resolves_cycles_by_recency() {
+        // Persisted tombstones from a rename-and-back (A -> B, then B -> A)
+        // form a cycle when read as an unordered map. Replayed oldest-first
+        // through the compression, the newest direction wins.
+        let mut state = sessions_state(&[]);
+        state.record_redirect("av", "Projects:av");
+        state.record_redirect("Projects:av", "av");
+        assert_eq!(
+            state.renamed,
+            HashMap::from([("Projects:av".to_string(), "av".to_string())])
+        );
+
+        // A third rename forward flips it forward again.
+        state.record_redirect("av", "Projects:av");
+        assert_eq!(
+            state.renamed,
+            HashMap::from([("av".to_string(), "Projects:av".to_string())])
+        );
+    }
+
+    #[test]
+    fn unchosen_cursor_resets_to_top_when_rows_reorder() {
+        // The default cursor position was never chosen by the user, so
+        // background churn that reorders the rows (here: the last-session
+        // marker arriving late) must reset it to the first selectable row
+        // instead of dragging it along by row identity.
+        let mut state = sessions_state(&[("cur", ""), ("alpha", ""), ("beta", "")]);
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+        assert_eq!(state.selected_project().unwrap().name, "alpha");
+
+        state.last_session = Some("beta".to_string());
+        state.apply_search_filter();
+        assert_eq!(state.selected_index, state.selectable_start);
+        assert_eq!(state.selected_project().unwrap().name, "beta");
+    }
+
+    #[test]
+    fn navigated_cursor_follows_its_row_across_reorder() {
+        let mut state = sessions_state(&[("cur", ""), ("alpha", ""), ("beta", "")]);
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+        state.move_selection_down(); // alpha -> beta: an explicit choice
+        assert_eq!(state.selected_project().unwrap().name, "beta");
+
+        // beta floats to the top; the navigated-to cursor follows it there.
+        state.last_session = Some("beta".to_string());
+        state.apply_search_filter();
+        assert_eq!(state.selected_project().unwrap().name, "beta");
+        assert_eq!(state.selected_index, state.selectable_start);
+
+        // A reset (query change / screen switch) discards the choice: the
+        // next reorder snaps back to the default row.
+        state.reset_selection();
+        state.last_session = Some("alpha".to_string());
+        state.apply_search_filter();
+        assert_eq!(state.selected_index, state.selectable_start);
+        assert_eq!(state.selected_project().unwrap().name, "alpha");
+    }
+
+    #[test]
     fn begin_rename_opens_prompt_for_any_session() {
         let mut state = sessions_state(&[("cur", ""), ("other", "~/p/other")]);
         state.current_session = Some("cur".to_string());
@@ -1233,8 +1320,9 @@ mod tests {
     #[test]
     fn cursor_follows_row_when_current_session_appears_late() {
         // Fresh-session boot: the list arrives before the current session is
-        // flagged, then the current session shows up and gets pinned. The cursor
-        // must follow the row it was on, not jump onto the new pinned current.
+        // flagged, then the current session shows up and gets pinned. The
+        // cursor must end up on the first *selectable* row (same row as
+        // before the pin), never on the new pinned current.
         let mut state = AppState::new(vec![], Theme::default());
         state.screen = Screen::Sessions;
 

@@ -48,6 +48,24 @@ in a nested bullet under the item.
     not filed yet)
   - peer-cache staleness: old→new rename redirects (in-memory + persisted tombstones)
     map stale session lists, so no phantom rows and no reconcile churn
+- [x] Kill/re-add convergence bug round (reported: pathless `main` + both twins,
+      kill one twin, re-add it — broke the next fresh instance)
+  - tombstones are timestamped (ms) and replayed oldest-first with path compression,
+    so a rename-and-back pair (escalate → kill/de-escalate → re-add/escalate)
+    collapses to the newest direction; the unordered load resolved the cycle
+    backwards — hiding the live survivor behind a phantom qualified row and making
+    the reconciler de-escalate the *current* session onto the live one (zellij's
+    ghost cache happened to refuse the clobber, but corrupted records were persisted)
+  - tombstones replay only on an instance's first sessions load; the worker's async
+    repeat of the load no longer flips live redirects backwards
+  - CLI rename "Session not found" (source renamed/killed before the CLI ran) is now
+    distinct from the ghost refusal: no revert, no flush, no retry/park — the next
+    authoritative snapshot settles it
+  - cursor: re-filters only identity-preserve a row the user actually navigated to;
+    the default cursor resets to the first selectable row when churn reorders the list
+  - e2e `kill_and_readd_twin_converges_without_phantom_rows` scripts the full
+    reported sequence; unit tests cover cycle replay, single-shot tombstone load,
+    source-gone renames, and both cursor behaviors
 - [ ] Pathless session creation
   - create a session with a bare name and no cwd (picker affordance or separate prompt)
   - reuse the `/`→`:` naming rules from rename/create

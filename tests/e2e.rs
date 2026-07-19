@@ -749,6 +749,126 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
     );
 }
 
+/// Reported break sequence: a pathless session (`main`) plus both twins, then
+/// killing one twin and immediately re-adding it. The kill de-escalates the
+/// survivor (`robocup-mj:austinvilla-system` -> `austinvilla-system`) and the
+/// re-add escalates it right back -- recording rename tombstones in BOTH
+/// directions within the freshness TTL. A fresh plugin instance opening in
+/// the re-added twin loads that pair; it must resolve it by recency (a
+/// cycle-blind load maps the LIVE qualified session to a phantom bare row).
+/// Also pins the default cursor position after all that churn.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn kill_and_readd_twin_converges_without_phantom_rows() {
+    let w = World::new("readd");
+    w.spawn("w1", "main");
+
+    // Both twins, landing in each as it is created.
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "robocup austin", "austinvilla-system");
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "AMRL austin", "AMRL:austinvilla-system");
+
+    // Opening the plugin escalates the bare twin (reconciliation only runs
+    // while an instance is loaded -- switching closes the plugin).
+    w.open_plugin("w1");
+    w.wait_sessions("w1", "bare twin escalated", |names| {
+        names.iter().any(|n| n == "robocup-mj:austinvilla-system")
+            && !names.iter().any(|n| n == "austinvilla-system")
+    });
+
+    // Back to the pathless session.
+    w.text("w1", "main");
+    w.wait_until("w1", "main row filtered in", |c| {
+        row_names(c).iter().any(|r| r == "main")
+    });
+    w.key("w1", "Enter");
+    w.wait_attached("w1", "main");
+
+    // Kill the AMRL twin from `main`; the survivor de-escalates without a
+    // visit (ghost refusal -> remote cache flush -> retried rename).
+    w.open_plugin("w1");
+    w.text("w1", "AMRL");
+    w.wait_until("w1", "AMRL row filtered in", |c| {
+        row_names(c).iter().any(|r| r == "AMRL/austinvilla-system")
+    });
+    w.key("w1", "Escape");
+    w.key("w1", "K");
+    w.wait_sessions("w1", "twin killed and survivor de-escalated", |names| {
+        names == ["austinvilla-system", "main"]
+    });
+
+    // Immediately re-add the same twin (plugin is still open, normal mode).
+    w.key("w1", "n");
+    w.wait_until("w1", "picker screen", |c| c.contains("New Session"));
+    w.text("w1", "AMRL austin");
+    w.wait_until("w1", "picker row for the AMRL dir", |c| {
+        c.contains("~/Projects/AMRL/austinvilla-system")
+    });
+    w.key("w1", "Enter");
+    w.wait_attached("w1", "AMRL:austinvilla-system");
+
+    // Fresh plugin instance in the re-added twin: both rename directions are
+    // on disk as fresh tombstones (av -> robocup-mj:av from the escalation,
+    // robocup-mj:av -> av from the de-escalation). Loading them must not
+    // hide the live bare survivor behind a phantom qualified row; the
+    // instance then escalates the survivor back around the re-added twin.
+    w.open_plugin("w1");
+    w.wait_sessions("w1", "survivor re-escalated after re-add", |names| {
+        names
+            == [
+                "AMRL:austinvilla-system",
+                "main",
+                "robocup-mj:austinvilla-system",
+            ]
+    });
+    w.wait_until("w1", "fresh instance lists the real names", |c| {
+        let rows = row_names(c);
+        rows.iter().any(|r| r == "AMRL/austinvilla-system")
+            && rows.iter().any(|r| r == "robocup-mj/austinvilla-system")
+            && rows.iter().any(|r| r == "main")
+    });
+
+    // Stability: the phantom mapping (and any rename churn) would surface
+    // within a few poll ticks.
+    sleep(SETTLE);
+    let rows = row_names(&w.capture("w1"));
+    assert!(
+        !rows.iter().any(|r| r == "austinvilla-system"),
+        "phantom bare-name row listed: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r == "robocup-mj/austinvilla-system"),
+        "live qualified session missing from the list: {rows:?}"
+    );
+    let mut names = w.sessions();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "AMRL:austinvilla-system".to_string(),
+            "main".to_string(),
+            "robocup-mj:austinvilla-system".to_string(),
+        ],
+        "host sessions diverged after the kill/re-add sequence"
+    );
+
+    // The default cursor sits on the first selectable row (`main`, the
+    // session we just left) -- not dragged elsewhere by the churn.
+    let ansi = w.capture_ansi("w1");
+    let main_line = ansi
+        .lines()
+        .find(|l| {
+            let plain = strip_ansi(l);
+            plain.contains('│') && plain.contains(" main")
+        })
+        .expect("main row missing");
+    assert!(
+        main_line.contains("[48;"),
+        "cursor is not on the first selectable row:\n{ansi}"
+    );
+}
+
 /// `K` kills the highlighted session and the row disappears.
 #[test]
 #[ignore = "e2e: requires tmux + zellij; run via make e2e"]

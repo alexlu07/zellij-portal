@@ -288,6 +288,12 @@ without a directory) is never auto-renamed; other names escalate around it.
 
 `gr` renames any session immediately, current or not. Typed `/` becomes `:`.
 
+Renames are also recorded as short-lived, timestamped tombstones so a fresh
+plugin instance opening while Zellij's peer cache is still stale maps the old
+name to the new one. Replayed oldest-first, a rename-and-back pair (kill a
+twin, then re-create it) resolves to the newest direction instead of ghosting
+the surviving session behind its former name.
+
 One Zellij quirk (0.44.x): a session's server leaks a *ghost* cache entry
 for every name that session has carried, and its rename validator checks
 that cache -- so renaming a session back to a former name (which is exactly

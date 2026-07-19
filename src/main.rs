@@ -86,7 +86,7 @@ use zessionizer::worker::ZessionizerWorker;
 use zessionizer::{
     handle_event,
     infrastructure::{expand_to_host_path, from_host_path},
-    Action, Config, Event, KeyCode, KeyPress,
+    Action, Config, Event, KeyCode, KeyPress, RenameOutcome,
 };
 
 // Register plugin and worker with Zellij -- wasm builds only. The generated
@@ -583,15 +583,26 @@ impl State {
         let old = context.get("old")?.clone();
         let new = context.get("new")?.clone();
         let auto = context.get("auto").map(String::as_str) == Some("true");
-        let success = exit_code == Some(0);
-        if !success {
+        let outcome = if exit_code == Some(0) {
+            RenameOutcome::Applied
+        } else {
             let error = String::from_utf8_lossy(stderr);
             tracing::warn!(old = %old, new = %new, exit_code = ?exit_code, error = %error, "CLI rename failed");
-        }
+            // Zellij 0.44 prints "Session '<old>' not found. ..." when the
+            // source session doesn't exist (it was renamed or killed before
+            // the CLI ran) and "A session by this name already exists." for
+            // the ghost-cache name refusal. Only the latter is a conflict
+            // worth reverting/flushing/retrying over.
+            if error.contains("not found") {
+                RenameOutcome::SourceGone
+            } else {
+                RenameOutcome::Refused
+            }
+        };
         Some(Event::RenameCompleted {
             old,
             new,
-            success,
+            outcome,
             auto,
         })
     }
