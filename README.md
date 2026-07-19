@@ -197,13 +197,17 @@ Press `Alt o` to enter session mode, then press `p` to open Zessionizer.
 |-----|--------|
 | `j` / `Down` | Move down in the list |
 | `k` / `Up` | Move up in the list |
-| `Enter` | Select project (switch to existing session or create new) |
-| `/` | Enter search mode |
-| `n` | Show projects view |
-| `s` | Show sessions view |
+| `Enter` | Switch to session (Sessions) / create session for directory (picker) |
+| `Ctrl+Enter` | Create a pathless session (picker; name prompt) |
+| `i` | Insert mode (type to filter) |
+| `n` | Open the New Session directory picker |
+| `gr` | Rename the highlighted session |
+| `gd` | Detach the highlighted session from its directory |
+| `ga` | Attach the highlighted session to a directory |
 | `K` (Shift+k) | Kill selected session |
+| `?` | Keybinding reference overlay |
 | `q` | Close plugin |
-| `Esc` | Close plugin |
+| `Esc` | Close plugin (Sessions) / back (picker) |
 
 #### Search Mode
 
@@ -263,12 +267,27 @@ touch /path/to/your/project/.zessionizer
 
 ### Session Management
 
-When you select a project:
+The two screens have distinct verbs: the **Sessions** screen switches (Enter
+on a row attaches to that session), the **New Session** picker always
+*creates*:
 
-- Zessionizer checks if a live session is backed by that directory (by path,
-  not by name -- renames don't fool it)
-- If yes: switches to the existing session
-- If no: creates a new session with the working directory set to the project path
+- Enter on a directory with no live session creates one, cwd set to it,
+  named by the naming rules below.
+- Enter on a directory that already has a live session (matched by path, not
+  by name -- renames don't fool it) opens a naming prompt for the *second*
+  session, pre-filled with the first free numeric suffix (`foo` -> `foo2`).
+  This is how you run several sessions on one project.
+- `Ctrl-Enter` creates a **pathless** session: a naming prompt opens
+  pre-filled with the current query; the session gets no cwd and no
+  directory association. (Requires a terminal that distinguishes Ctrl-Enter
+  from Enter -- CSI-u/kitty keyboard protocol.)
+
+The directory association itself is editable from the Sessions screen: `gd`
+detaches the highlighted session from its directory (the name stays put and
+is never auto-renamed again), `ga` attaches it to a directory picked from
+the list. Neither touches the session itself -- a running session's cwd
+can't change; this is the plugin's bookkeeping (naming, duplicate
+detection, frecency).
 
 ### Session Naming
 
@@ -287,6 +306,10 @@ yourself with `gr` (or any session renamed outside the plugin, or started
 without a directory) is never auto-renamed; other names escalate around it.
 
 `gr` renames any session immediately, current or not. Typed `/` becomes `:`.
+A duplicate session (numeric suffix or your own name from the prompt) and a
+pathless session are fixed names from birth; `gd` (detach) makes an existing
+session's name fixed, and `ga` (attach) puts a session's name back under
+management when it matches the attached directory's trailing path.
 
 Renames are also recorded as short-lived, timestamped tombstones so a fresh
 plugin instance opening while Zellij's peer cache is still stale maps the old

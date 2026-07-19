@@ -66,12 +66,21 @@ in a nested bullet under the item.
   - e2e `kill_and_readd_twin_converges_without_phantom_rows` scripts the full
     reported sequence; unit tests cover cycle replay, single-shot tombstone load,
     source-gone renames, and both cursor behaviors
-- [ ] Pathless session creation
-  - create a session with a bare name and no cwd (picker affordance or separate prompt)
-  - reuse the `/`→`:` naming rules from rename/create
-  - design note: an explicitly named session is a *fixed* name (never auto-renamed) and
-    gets no session→path record — which also makes named-create-with-cwd the clean
-    multiple-sessions-per-path affordance
+- [x] Pathless session creation (+ always-create picker, detach/attach)
+  - `Ctrl-Enter` on the picker opens a name prompt pre-filled with the query; creates a
+    session with no cwd and no session→path record (fixed name from birth). Requires a
+    CSI-u/kitty-protocol terminal — zellij delivers `Enter+Ctrl` fine (verified 0.44),
+    but legacy stacks send plain Enter; e2e injects the raw `ESC [13;5u` sequence
+  - picker Enter now **always creates** (switching is the Sessions screen's job): a
+    directory that already has a live session (path-matched) opens a duplicate-name
+    prompt defaulting to the first free numeric suffix (`foo` → `foo2`, fixed name) —
+    this is the multiple-sessions-per-path affordance; the old silent switch-by-path
+    is gone
+  - `gd` detaches the highlighted session from its path (record dropped, name kept →
+    fixed); `ga` attaches it to a directory picked from the list (record only — the
+    name is kept, and is managed again only if it equals the new path's tail)
+  - prompts share one inline editor (`Prompt`/`PromptKind` in state); canceling any
+    prompt now restores the query it replaced
 - [ ] Fix insert-mode cursor hiding the character under it
   - the thin `▏` caret is drawn *over* the cursor cell, so the character there visually
     disappears — looks like a deletion; caret must not replace the char it sits on

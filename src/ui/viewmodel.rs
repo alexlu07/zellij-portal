@@ -119,6 +119,9 @@ pub enum ModeBadge {
     Replace,
     /// The inline rename prompt is open (whatever the editor mode).
     Rename,
+    /// An inline name-a-new-session prompt is open (duplicate or pathless
+    /// create).
+    Name,
 }
 
 impl ModeBadge {
@@ -131,6 +134,7 @@ impl ModeBadge {
             Self::Visual => "VISUAL",
             Self::Replace => "REPLACE",
             Self::Rename => "RENAME",
+            Self::Name => "NAME",
         }
     }
 }

@@ -155,12 +155,19 @@ pub struct AppState {
     /// if still valid.
     pub pending_manual_renames: Vec<RenameOp>,
 
-    /// Active inline rename prompt, if any.
+    /// Active inline prompt (rename or name-a-new-session), if any.
     ///
-    /// When `Some`, the search bar is repurposed as a rename input pre-filled
-    /// with the target's display label; keystrokes edit the name rather than the
-    /// search query, and `Enter` commits (see the handler).
-    pub rename_prompt: Option<RenameTarget>,
+    /// When `Some`, the search bar is repurposed as a name input; keystrokes
+    /// edit the name rather than the search query, and `Enter` commits (see
+    /// the handler). The query that was in the bar is saved and restored on
+    /// cancel.
+    pub prompt: Option<Prompt>,
+
+    /// When `Some`, the Picker screen is in *attach* mode: `Enter` on a
+    /// directory attaches it to this session (records the session->path
+    /// mapping) instead of creating a session. Only meaningful while
+    /// [`screen`](Self::screen) is [`Screen::Picker`].
+    pub attach_session: Option<String>,
 
     /// Transient one-line notice shown under the search bar (e.g. why a rename
     /// was rejected). Cleared on the next screen transition.
@@ -180,6 +187,31 @@ pub struct AppState {
     /// Whether the first `SessionsLoaded` worker response has arrived. See
     /// [`projects_loaded`](Self::projects_loaded).
     pub sessions_loaded: bool,
+}
+
+/// An active inline prompt repurposing the search bar as a name input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    /// What committing the typed name does.
+    pub kind: PromptKind,
+    /// The search query that was in the bar when the prompt opened; restored
+    /// on cancel so the filter isn't lost.
+    pub saved_query: String,
+}
+
+/// What an inline prompt commits to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptKind {
+    /// `gr` -- rename the target session.
+    Rename(RenameTarget),
+    /// Name a session about to be created: for a directory that already has
+    /// a live session (`path: Some`, the always-create duplicate flow) or
+    /// with no directory at all (`path: None`, `Ctrl-Enter` pathless create).
+    Create {
+        /// The directory to back the new session; `None` creates a pathless
+        /// session (fixed name, no cwd, no session->path record).
+        path: Option<String>,
+    },
 }
 
 /// The session targeted by an in-progress inline rename (`gr`).
@@ -229,7 +261,8 @@ impl AppState {
             renamed: HashMap::new(),
             rename_failures: HashMap::new(),
             pending_manual_renames: vec![],
-            rename_prompt: None,
+            prompt: None,
+            attach_session: None,
             hint: None,
             help_open: false,
             projects_loaded: false,
@@ -655,7 +688,8 @@ impl AppState {
     pub fn reset_view(&mut self) {
         self.editor.reset();
         self.screen = Screen::Sessions;
-        self.rename_prompt = None;
+        self.prompt = None;
+        self.attach_session = None;
         self.hint = None;
         self.apply_search_filter();
         self.reset_selection();
@@ -670,21 +704,69 @@ impl AppState {
         };
         let is_current = self.current_session.as_deref() == Some(target.name.as_str());
 
-        self.editor.set_text(target.label());
-        self.rename_prompt = Some(RenameTarget {
-            name: target.name.clone(),
-            path: target.path.clone(),
-            is_current,
-        });
-        self.hint = None;
+        self.open_prompt(
+            PromptKind::Rename(RenameTarget {
+                name: target.name.clone(),
+                path: target.path.clone(),
+                is_current,
+            }),
+            target.label(),
+        );
         true
     }
 
-    /// Cancels an in-progress rename prompt, returning to a clean Sessions view.
-    pub fn cancel_rename(&mut self) {
-        self.rename_prompt = None;
+    /// Opens an inline prompt of the given kind, pre-filled with `prefill`,
+    /// saving the current query for restoration on cancel.
+    pub fn open_prompt(&mut self, kind: PromptKind, prefill: &str) {
+        let saved_query = self.query();
+        self.editor.set_text(prefill);
+        self.prompt = Some(Prompt { kind, saved_query });
         self.hint = None;
-        self.editor.reset_normal();
+    }
+
+    /// The default name for a *duplicate* session on `path` (always-create):
+    /// the name the directory would carry as its only session, suffixed with
+    /// the first free number when that name is already taken (`foo` -> `foo2`,
+    /// `foo3`, ...). Suffixed names aren't path suffixes, so a duplicate is
+    /// automatically *fixed* -- the reconciler never touches it.
+    #[must_use]
+    pub fn duplicate_name_default(&self, path: &str) -> String {
+        // Compute the managed target as if this were the directory's only
+        // session: same-path live sessions are excluded from the suffix
+        // ladder (duplicate identical paths can never disambiguate).
+        let mut managed: Vec<&str> = self
+            .managed_session_paths()
+            .into_iter()
+            .filter(|p| *p != path)
+            .collect();
+        managed.push(path);
+        let base = managed_target(path, &managed, &self.fixed_session_names());
+        if base.is_empty() {
+            return String::new();
+        }
+        if !self.active_sessions.contains(&base) {
+            return base;
+        }
+        // Finite bound only to satisfy the lint -- the active set is finite,
+        // so a free suffix is always found long before it.
+        (2..u32::MAX)
+            .map(|i| format!("{base}{i}"))
+            .find(|cand| !self.active_sessions.contains(cand))
+            .unwrap_or_default()
+    }
+
+    /// Cancels an in-progress rename prompt, returning to a clean Sessions view.
+    pub fn cancel_prompt(&mut self) {
+        let saved = self
+            .prompt
+            .take()
+            .map(|p| p.saved_query)
+            .unwrap_or_default();
+        self.hint = None;
+        // Restore the pre-prompt query and re-filter with it; we got here
+        // via Esc, so land in normal mode.
+        self.editor.set_text(&saved);
+        self.editor.enter_normal();
         self.apply_search_filter();
         self.reset_selection();
     }
@@ -913,14 +995,25 @@ impl AppState {
     }
 
     fn compute_header(&self) -> crate::ui::viewmodel::HeaderInfo {
-        if let Some(target) = &self.rename_prompt {
-            return crate::ui::viewmodel::HeaderInfo {
-                title: format!(" Rename {} ", target.name),
+        if let Some(prompt) = &self.prompt {
+            let title = match &prompt.kind {
+                PromptKind::Rename(target) => format!(" Rename {} ", target.name),
+                PromptKind::Create { path: Some(_) } => " Name duplicate session ".to_string(),
+                PromptKind::Create { path: None } => " Name new session ".to_string(),
             };
+            return crate::ui::viewmodel::HeaderInfo { title };
         }
-        let (view_name, count) = match self.screen {
-            Screen::Sessions => ("Sessions", self.filtered_projects.len()),
-            Screen::Picker => ("New Session", self.filtered_projects.len()),
+        let count = self.filtered_projects.len();
+        if self.screen == Screen::Picker {
+            if let Some(session) = &self.attach_session {
+                return crate::ui::viewmodel::HeaderInfo {
+                    title: format!(" Attach {} ({count}) ", to_display_name(session)),
+                };
+            }
+        }
+        let view_name = match self.screen {
+            Screen::Sessions => "Sessions",
+            Screen::Picker => "New Session",
         };
         crate::ui::viewmodel::HeaderInfo {
             title: format!(" {view_name} ({count}) "),
@@ -929,13 +1022,19 @@ impl AppState {
 
     fn compute_footer(&self) -> crate::ui::viewmodel::FooterInfo {
         // Minimal by design: the full reference lives behind `?` (pointed at
-        // from every mode; from insert that means Esc first). The rename
-        // prompt is the exception -- its keys (and the `/`->`:` normalization)
-        // aren't discoverable anywhere else while it's open.
-        let base = if self.rename_prompt.is_some() {
-            "Enter apply · Esc cancel · / → :"
-        } else {
-            "? help"
+        // from every mode; from insert that means Esc first). The inline
+        // prompts and attach mode are the exception -- their keys (and the
+        // `/`->`:` normalization) aren't discoverable anywhere else while
+        // they're open.
+        let base = match &self.prompt {
+            Some(prompt) => match &prompt.kind {
+                PromptKind::Rename(_) => "Enter apply · Esc cancel · / → :",
+                PromptKind::Create { .. } => "Enter create · Esc cancel · / → :",
+            },
+            None if self.screen == Screen::Picker && self.attach_session.is_some() => {
+                "Enter attach · Esc cancel"
+            }
+            None => "? help",
         };
 
         // Rejection/warning hints always surface, whatever the mode.
@@ -951,25 +1050,30 @@ impl AppState {
         use crate::ui::viewmodel::ModeBadge;
 
         crate::ui::viewmodel::SearchBarInfo {
-            // The bar doubles as the rename input; relabel it so it's clear the
-            // text is a new name, not a filter.
-            prefix: if self.rename_prompt.is_some() {
-                " Rename: "
-            } else {
-                " > "
-            },
-            // The rename prompt gets its own badge (the vim mode matters less
-            // than "you are renaming"); otherwise it tracks the editor mode.
-            mode: if self.rename_prompt.is_some() {
-                ModeBadge::Rename
-            } else {
-                match self.editor.mode() {
+            // The bar doubles as the prompt input; relabel it so it's clear
+            // the text is a name, not a filter.
+            prefix: self
+                .prompt
+                .as_ref()
+                .map_or(" > ", |prompt| match &prompt.kind {
+                    PromptKind::Rename(_) => " Rename: ",
+                    PromptKind::Create { .. } => " Name: ",
+                }),
+            // Prompts get their own badge (the vim mode matters less than
+            // "you are naming something"); otherwise it tracks the editor
+            // mode.
+            mode: self.prompt.as_ref().map_or_else(
+                || match self.editor.mode() {
                     EditorMode::Normal => ModeBadge::Normal,
                     EditorMode::Insert => ModeBadge::Insert,
                     EditorMode::Visual => ModeBadge::Visual,
                     EditorMode::Replace => ModeBadge::Replace,
-                }
-            },
+                },
+                |prompt| match &prompt.kind {
+                    PromptKind::Rename(_) => ModeBadge::Rename,
+                    PromptKind::Create { .. } => ModeBadge::Name,
+                },
+            ),
             query: self.editor.text(),
             cursor: self.editor.cursor(),
             block_cursor: self.editor.mode() != EditorMode::Insert,
@@ -1284,16 +1388,22 @@ mod tests {
             Some("other")
         );
 
+        let rename_target =
+            |state: &AppState| match &state.prompt.as_ref().expect("prompt open").kind {
+                PromptKind::Rename(t) => t.clone(),
+                other => panic!("expected rename prompt, got {other:?}"),
+            };
+
         assert!(state.begin_rename());
-        let target = state.rename_prompt.clone().expect("prompt open");
+        let target = rename_target(&state);
         assert!(!target.is_current);
         assert_eq!(target.name, "other");
 
         // The pinned current session is renameable too.
-        state.cancel_rename();
+        state.cancel_prompt();
         state.move_selection_up();
         assert!(state.begin_rename());
-        let target = state.rename_prompt.expect("prompt open");
+        let target = rename_target(&state);
         assert!(target.is_current);
         assert_eq!(target.name, "cur");
     }

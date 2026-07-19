@@ -115,6 +115,10 @@ pub enum ListCmd {
     Kill,
     /// `gr` -- rename the current session.
     RenameCurrent,
+    /// `gd` -- detach the highlighted session from its path.
+    Detach,
+    /// `ga` -- attach the highlighted session to a path (opens the picker).
+    AttachPath,
     /// `?` -- open the keybinding-reference overlay.
     Help,
 }
@@ -135,6 +139,9 @@ pub enum EditorOutcome {
     ListNav(Dir),
     /// Selection was requested (`Enter`).
     Select,
+    /// The alternate selection chord (`Ctrl-Enter`, any mode). The caller
+    /// decides what it means per screen (picker: create a pathless session).
+    AltSelect,
     /// Close the plugin (`Ctrl-c`).
     Close,
     /// `Esc` in normal mode -- the caller decides whether this closes the
@@ -277,6 +284,16 @@ impl LineEditor {
         self.mode = EditorMode::Normal;
     }
 
+    /// Drops to normal mode without touching the buffer (cursor clamped).
+    /// Used when restoring a saved query after a prompt cancel.
+    pub fn enter_normal(&mut self) {
+        self.mode = EditorMode::Normal;
+        self.pending = Pending::None;
+        self.visual_anchor = None;
+        self.coalescing = false;
+        self.clamp_cursor();
+    }
+
     /// Replaces the buffer with `text` and enters insert mode with the cursor
     /// at the end. Used to pre-fill an inline prompt (e.g. rename).
     pub fn set_text(&mut self, text: &str) {
@@ -356,6 +373,10 @@ impl LineEditor {
                 KeyCode::Char('c') => return EditorOutcome::Close,
                 KeyCode::Char('n') => return EditorOutcome::ListNav(Dir::Down),
                 KeyCode::Char('p') => return EditorOutcome::ListNav(Dir::Up),
+                // Requires a terminal stack that disambiguates Ctrl-Enter
+                // from Enter (CSI-u / kitty keyboard protocol); otherwise the
+                // event arrives as a plain Enter and never reaches here.
+                KeyCode::Enter => return EditorOutcome::AltSelect,
                 KeyCode::Char('r') if self.mode == EditorMode::Normal => {
                     let changed = self.redo();
                     return EditorOutcome::Consumed {
@@ -828,11 +849,12 @@ impl LineEditor {
         }
     }
 
-    fn resolve_gprefix(key: KeyPress) -> EditorOutcome {
-        if key.code == KeyCode::Char('r') {
-            EditorOutcome::ListCommand(ListCmd::RenameCurrent)
-        } else {
-            EditorOutcome::Noop
+    const fn resolve_gprefix(key: KeyPress) -> EditorOutcome {
+        match key.code {
+            KeyCode::Char('r') => EditorOutcome::ListCommand(ListCmd::RenameCurrent),
+            KeyCode::Char('d') => EditorOutcome::ListCommand(ListCmd::Detach),
+            KeyCode::Char('a') => EditorOutcome::ListCommand(ListCmd::AttachPath),
+            _ => EditorOutcome::Noop,
         }
     }
 

@@ -208,6 +208,37 @@ keybinds {{
         sleep(Duration::from_millis(250));
     }
 
+    /// Sends Ctrl-Enter as its raw CSI-u encoding (`ESC [13;5u`).
+    ///
+    /// `send-keys C-Enter` degrades to a plain Enter unless tmux's
+    /// extended-keys negotiation is active end-to-end; pasting the raw
+    /// sequence bypasses tmux's key translation and Zellij parses it into
+    /// `Enter + Ctrl` for the plugin (verified against zellij 0.44).
+    fn key_ctrl_enter(&self, window: &str) {
+        use std::io::Write;
+        let mut child = Command::new("tmux")
+            .args([
+                "-L",
+                &self.tmux_socket,
+                "load-buffer",
+                "-b",
+                "zess-raw",
+                "-",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn tmux load-buffer");
+        child
+            .stdin
+            .take()
+            .expect("stdin piped")
+            .write_all(b"\x1b[13;5u")
+            .expect("failed to write raw key sequence");
+        assert!(child.wait().expect("tmux load-buffer").success());
+        self.tmux(&["paste-buffer", "-d", "-b", "zess-raw", "-t", window]);
+        sleep(Duration::from_millis(250));
+    }
+
     /// Types text literally into the focused pane.
     fn text(&self, window: &str, text: &str) {
         self.tmux(&["send-keys", "-t", window, "-l", "--", text]);
@@ -658,13 +689,15 @@ fn cold_open_cursor_starts_below_current() {
     );
 }
 
-/// Reported regression: create both twins, `gr`-rename the AMRL one, then
-/// re-select the robocup directory from the picker. Re-selecting a directory
-/// that already has a live session must SWITCH to it -- never spawn a second
-/// session for the same directory.
+/// Create both twins, `gr`-rename the AMRL one (eager CLI rename + the
+/// de-escalation that follows), then re-select the robocup directory from
+/// the picker. Always-create: a directory that already has a live session --
+/// detected by path, so the rename doesn't fool it -- opens the
+/// duplicate-name prompt (defaulting to the first free numeric suffix), and
+/// confirming creates the second session for that directory.
 #[test]
 #[ignore = "e2e: requires tmux + zellij; run via make e2e"]
-fn recreate_after_rename_switches_instead_of_duplicating() {
+fn reselecting_backed_directory_prompts_and_creates_duplicate() {
     let w = World::new("recreate");
     w.spawn("w1", "alpha");
 
@@ -717,10 +750,10 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
         "unexpected names after the custom rename"
     );
 
-    // Re-select the robocup directory: its session has been renamed since,
-    // but a live session backs the path, so this must SWITCH to it under
-    // whatever name it currently carries -- never spawn a duplicate.
-    // (The rename prompt left us in normal mode; `n` opens the picker.)
+    // Re-select the robocup directory: a live session backs the path (under
+    // its shrunk name), so the duplicate-name prompt opens, pre-filled with
+    // the first free suffix. (The rename prompt left us in normal mode; `n`
+    // opens the picker.)
     w.key("w1", "n");
     w.wait_until("w1", "picker screen", |c| c.contains("New Session"));
     w.text("w1", "robocup austin");
@@ -728,12 +761,13 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
         c.contains("~/Projects/robocup-mj/austinvilla-system")
     });
     w.key("w1", "Enter");
-    sleep(Duration::from_millis(800));
-
-    w.open_plugin("w1");
-    w.wait_until("w1", "attached to the robocup session", |c| {
-        c.contains("* austinvilla-system")
+    w.wait_until("w1", "duplicate-name prompt with suffix default", |c| {
+        c.contains("Name duplicate session") && c.contains("Name: austinvilla-system2")
     });
+
+    // Accepting the default creates the second session for the directory.
+    w.key("w1", "Enter");
+    w.wait_attached("w1", "austinvilla-system2");
     sleep(SETTLE);
 
     let mut names = w.sessions();
@@ -744,8 +778,9 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
             "AMRL:austinvilla-system1".to_string(),
             "alpha".to_string(),
             "austinvilla-system".to_string(),
+            "austinvilla-system2".to_string(),
         ],
-        "re-selecting the robocup directory duplicated its session"
+        "expected a suffixed duplicate session for the re-selected directory"
     );
 }
 
@@ -866,6 +901,117 @@ fn kill_and_readd_twin_converges_without_phantom_rows() {
     assert!(
         main_line.contains("[48;"),
         "cursor is not on the first selectable row:\n{ansi}"
+    );
+}
+
+/// Ctrl-Enter on the picker creates a *pathless* session: the name prompt
+/// opens pre-filled with the query, and confirming creates a session with no
+/// cwd and no directory association -- a fixed name the reconciler never
+/// touches.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn ctrl_enter_creates_pathless_session() {
+    let w = World::new("pathless");
+    w.spawn("w1", "alpha");
+
+    w.open_plugin("w1");
+    w.key("w1", "Escape");
+    w.key("w1", "n");
+    w.wait_until("w1", "picker screen", |c| c.contains("New Session"));
+    w.text("w1", "scratch");
+    w.key_ctrl_enter("w1");
+    w.wait_until("w1", "name prompt pre-filled with the query", |c| {
+        c.contains("Name new session") && c.contains("Name: scratch")
+    });
+    w.key("w1", "Enter");
+    w.wait_attached("w1", "scratch");
+
+    // Stable: nothing renames the pathless session, no phantom rows.
+    w.open_plugin("w1");
+    w.wait_until("w1", "scratch pinned as current", |c| {
+        c.contains("* scratch")
+    });
+    sleep(SETTLE);
+    let mut names = w.sessions();
+    names.sort();
+    assert_eq!(names, vec!["alpha".to_string(), "scratch".to_string()]);
+}
+
+/// `ga` attaches a session to a directory picked from the list; `gd`
+/// detaches one. The association (not the name) is what changes: an attached
+/// directory prompts for a duplicate name on re-select, and after detaching
+/// everything the directory creates a fresh session again.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn detach_and_attach_rebind_the_directory_association() {
+    let w = World::new("attach");
+    w.spawn("w1", "alpha");
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "solo", "solo");
+
+    // Attach the (pathless) alpha session to the solo directory.
+    w.open_plugin("w1");
+    w.text("w1", "alpha");
+    w.wait_until("w1", "alpha row filtered in", |c| {
+        row_names(c).iter().any(|r| r == "alpha")
+    });
+    w.key("w1", "Escape");
+    w.text("w1", "ga");
+    w.wait_until("w1", "attach picker", |c| c.contains("Attach alpha"));
+    w.text("w1", "solo");
+    w.wait_until("w1", "solo dir row", |c| c.contains("~/Projects/solo"));
+    w.key("w1", "Enter");
+    w.wait_until("w1", "attach confirmation", |c| {
+        c.contains("attached alpha") && c.contains("Sessions (")
+    });
+
+    // The solo directory is now doubly backed (session `solo` + alpha):
+    // re-selecting it opens the duplicate prompt. Cancel it.
+    w.key("w1", "n");
+    w.wait_until("w1", "picker screen", |c| c.contains("New Session"));
+    w.text("w1", "solo");
+    w.wait_until("w1", "solo dir row", |c| c.contains("~/Projects/solo"));
+    w.key("w1", "Enter");
+    w.wait_until("w1", "duplicate prompt for the attached dir", |c| {
+        c.contains("Name duplicate session")
+    });
+    w.key("w1", "Escape");
+    w.key("w1", "Escape");
+    w.wait_until("w1", "back on the picker", |c| c.contains("New Session"));
+    w.key("w1", "Escape");
+    w.wait_until("w1", "back on sessions", |c| c.contains("Sessions ("));
+
+    // Detach both: the pinned current (solo) and alpha.
+    w.key("w1", "k"); // onto the pinned current row
+    w.text("w1", "gd");
+    w.wait_until("w1", "solo detached", |c| c.contains("detached solo"));
+    w.key("w1", "i");
+    w.text("w1", "alpha");
+    w.key("w1", "Escape");
+    w.text("w1", "gd");
+    w.wait_until("w1", "alpha detached", |c| c.contains("detached alpha"));
+
+    // No session backs the solo directory anymore: Enter creates a fresh
+    // one directly -- qualified, because the bare name is held by the (now
+    // fixed) orphan `solo`.
+    w.key("w1", "n");
+    w.wait_until("w1", "picker screen", |c| c.contains("New Session"));
+    w.text("w1", "solo");
+    w.wait_until("w1", "solo dir row", |c| c.contains("~/Projects/solo"));
+    w.key("w1", "Enter");
+    w.wait_attached("w1", "Projects:solo");
+
+    sleep(SETTLE);
+    let mut names = w.sessions();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "Projects:solo".to_string(),
+            "alpha".to_string(),
+            "solo".to_string(),
+        ],
+        "detach/attach left unexpected sessions"
     );
 }
 

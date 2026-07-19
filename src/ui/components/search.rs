@@ -85,7 +85,9 @@ const fn badge_bg(mode: ModeBadge, theme: &Theme) -> zellij_tile::prelude::Palet
         ModeBadge::Insert => theme.colors.mode_insert_bg,
         ModeBadge::Visual => theme.colors.mode_visual_bg,
         ModeBadge::Replace => theme.colors.mode_replace_bg,
-        ModeBadge::Rename => theme.colors.mode_rename_bg,
+        // The name prompt shares the rename badge color (both are "typing a
+        // session name", no separate theme slot).
+        ModeBadge::Rename | ModeBadge::Name => theme.colors.mode_rename_bg,
     }
 }
 

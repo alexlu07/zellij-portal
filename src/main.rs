@@ -767,13 +767,20 @@ impl State {
                 // then applies the user's own `default_layout` to a new
                 // session. (Either way, an already-running session just gets
                 // switched into, keeping its tabs.)
+                // A pathless create carries an empty path: send no cwd at
+                // all, exactly like a plain `zellij` launch.
+                let cwd = if lossy.is_empty() {
+                    None
+                } else {
+                    Some(host_path)
+                };
                 match self.layout.as_deref() {
                     Some(layout) => switch_session_with_layout(
                         Some(name),
                         layout_info_for(layout, &self.host_home),
-                        Some(host_path),
+                        cwd,
                     ),
-                    None => switch_session_with_cwd(Some(name), Some(host_path)),
+                    None => switch_session_with_cwd(Some(name), cwd),
                 }
                 // Close (not hide) so reopening in any session starts fresh.
                 close_self();

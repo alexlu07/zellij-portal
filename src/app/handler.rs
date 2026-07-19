@@ -15,7 +15,7 @@
 
 use crate::app::editor::{Dir, EditorOutcome, KeyPress, ListCmd};
 use crate::app::modes::Screen;
-use crate::app::state::{RenameOp, MAX_RENAME_ATTEMPTS};
+use crate::app::state::{PromptKind, RenameOp, RenameTarget, MAX_RENAME_ATTEMPTS};
 use crate::app::{Action, AppState};
 use crate::domain::error::Result;
 use crate::domain::{managed_target, to_real_session_name};
@@ -309,10 +309,10 @@ fn route_key(state: &mut AppState, key: KeyPress) -> Result<(bool, Vec<Action>)>
 
     let outcome = state.editor.handle_key(key);
 
-    // While an inline rename prompt is open the bar is a name input, not a
-    // filter, so the editor's text edits must not re-run the search.
-    if state.rename_prompt.is_some() {
-        return route_key_rename(state, outcome);
+    // While an inline prompt is open the bar is a name input, not a filter,
+    // so the editor's text edits must not re-run the search.
+    if state.prompt.is_some() {
+        return route_key_prompt(state, outcome);
     }
 
     match outcome {
@@ -339,13 +339,27 @@ fn route_key(state: &mut AppState, key: KeyPress) -> Result<(bool, Vec<Action>)>
             Ok((true, vec![]))
         }
         EditorOutcome::Select => do_select(state),
+        EditorOutcome::AltSelect => {
+            // Ctrl-Enter: create a pathless session, named in an inline
+            // prompt pre-filled with whatever was typed as the query.
+            // Picker only -- the Sessions screen has no create semantics.
+            if state.screen == Screen::Picker && state.attach_session.is_none() {
+                let prefill = state.query().trim().to_string();
+                state.open_prompt(PromptKind::Create { path: None }, &prefill);
+                Ok((true, vec![]))
+            } else {
+                Ok((false, vec![]))
+            }
+        }
         EditorOutcome::Close => Ok((false, vec![close_plugin(state)])),
         EditorOutcome::Escape => match state.screen {
             // On the launch screen, Esc-in-normal closes the plugin.
             Screen::Sessions => Ok((false, vec![close_plugin(state)])),
             // In the picker, Esc-in-normal pops back to the sessions screen,
-            // staying in normal mode (we got here from normal).
+            // staying in normal mode (we got here from normal). Leaving also
+            // abandons attach mode.
             Screen::Picker => {
+                state.attach_session = None;
                 switch_screen(state, Screen::Sessions, EditorStart::Normal);
                 Ok((true, vec![]))
             }
@@ -361,6 +375,8 @@ fn route_key(state: &mut AppState, key: KeyPress) -> Result<(bool, Vec<Action>)>
             }
         }
         EditorOutcome::ListCommand(ListCmd::Kill) => do_kill(state),
+        EditorOutcome::ListCommand(ListCmd::Detach) => do_detach(state),
+        EditorOutcome::ListCommand(ListCmd::AttachPath) => do_attach_begin(state),
         EditorOutcome::ListCommand(ListCmd::Help) => {
             state.help_open = true;
             Ok((true, vec![]))
@@ -368,28 +384,41 @@ fn route_key(state: &mut AppState, key: KeyPress) -> Result<(bool, Vec<Action>)>
     }
 }
 
-/// Routes a keypress while the inline rename prompt is open.
+/// Routes a keypress while an inline prompt (rename or create-name) is open.
 ///
 /// The editor still owns text editing (vim motions and all), but its outcomes
-/// mean different things here: `Enter` commits the rename, `Esc`-in-normal
-/// cancels, `Ctrl-c` closes the plugin. Text edits just re-render (no filtering),
-/// and list navigation/commands are inert.
-fn route_key_rename(state: &mut AppState, outcome: EditorOutcome) -> Result<(bool, Vec<Action>)> {
+/// mean different things here: `Enter` commits, `Esc`-in-normal cancels
+/// (restoring the saved query), `Ctrl-c` closes the plugin. Text edits just
+/// re-render (no filtering), and list navigation/commands are inert.
+fn route_key_prompt(state: &mut AppState, outcome: EditorOutcome) -> Result<(bool, Vec<Action>)> {
     match outcome {
         EditorOutcome::Consumed { .. } => {
             // Typing a fresh name clears any prior rejection hint.
             state.hint = None;
             Ok((true, vec![]))
         }
-        EditorOutcome::Select => commit_rename(state),
+        // Ctrl-Enter commits like Enter -- with the prompt already open, the
+        // distinction has no further meaning.
+        EditorOutcome::Select | EditorOutcome::AltSelect => commit_prompt(state),
         EditorOutcome::Close => Ok((false, vec![close_plugin(state)])),
         EditorOutcome::Escape => {
-            state.cancel_rename();
+            state.cancel_prompt();
             Ok((true, vec![]))
         }
         EditorOutcome::Noop | EditorOutcome::ListNav(_) | EditorOutcome::ListCommand(_) => {
             Ok((false, vec![]))
         }
+    }
+}
+
+/// Commits the open inline prompt with the typed name.
+fn commit_prompt(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
+    let Some(prompt) = state.prompt.clone() else {
+        return Ok((false, vec![]));
+    };
+    match prompt.kind {
+        PromptKind::Rename(target) => commit_rename(state, &target),
+        PromptKind::Create { path } => commit_create(state, path),
     }
 }
 
@@ -406,11 +435,7 @@ fn route_key_rename(state: &mut AppState, outcome: EditorOutcome) -> Result<(boo
 /// optimistically and reverted on `Event::RenameCompleted` failure). Either
 /// way the plugin stays open showing the renamed row.
 #[allow(clippy::unnecessary_wraps)]
-fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
-    let Some(target) = state.rename_prompt.clone() else {
-        return Ok((false, vec![]));
-    };
-
+fn commit_rename(state: &mut AppState, target: &RenameTarget) -> Result<(bool, Vec<Action>)> {
     let new_real = to_real_session_name(state.query().trim());
 
     // `target.name` is itself in `active_sessions`, so an unchanged name is
@@ -423,7 +448,7 @@ fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
     let actions = issue_rename(
         state,
         &RenameOp {
-            old: target.name,
+            old: target.name.clone(),
             new: new_real,
             is_current: target.is_current,
         },
@@ -431,12 +456,45 @@ fn commit_rename(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
     );
 
     // Back to the Sessions view; the row shows its new name.
-    state.rename_prompt = None;
+    state.prompt = None;
     state.hint = None;
     state.editor.reset_normal();
     state.apply_search_filter();
     state.reset_selection();
     Ok((true, actions))
+}
+
+/// Commits a create-name prompt: creates (and switches into) a session with
+/// the typed name -- backed by `path` when given (the always-create duplicate
+/// flow), or pathless (`Ctrl-Enter`): no cwd and no session->path record, so
+/// the name is *fixed* from birth.
+///
+/// The collision check is load-bearing: `switch_session` on a live name would
+/// switch into that session instead of creating one.
+#[allow(clippy::unnecessary_wraps)]
+fn commit_create(state: &mut AppState, path: Option<String>) -> Result<(bool, Vec<Action>)> {
+    let name = to_real_session_name(state.query().trim());
+
+    if name.is_empty() || state.active_sessions.contains(&name) {
+        state.hint = Some("invalid name (empty or already taken)".to_string());
+        return Ok((true, vec![]));
+    }
+
+    if let Some(dir) = &path {
+        state.session_paths.insert(name.clone(), dir.clone());
+    }
+
+    tracing::debug!(session_name = %name, path = ?path, "creating named session from prompt");
+    let action = Action::CreateSession {
+        name,
+        path: PathBuf::from(path.unwrap_or_default()),
+    };
+    let mut actions = persist_session_actions(state, &action);
+    actions.push(action);
+
+    // Creating switches into the new session, which closes the plugin.
+    state.reset_view();
+    Ok((false, actions))
 }
 
 /// Issues one eager rename: applies it to in-memory state (rows update
@@ -566,11 +624,20 @@ fn do_select(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
         return Ok((false, vec![]));
     }
 
+    // In attach mode, Enter on a directory binds it to the pending session
+    // instead of creating anything.
+    if state.screen == Screen::Picker {
+        if let Some(session) = state.attach_session.clone() {
+            return commit_attach(state, &session, &project.path);
+        }
+    }
+
     let action = match state.screen {
         Screen::Sessions => select_session(&project),
         Screen::Picker => match select_directory(state, &project) {
             Some(action) => action,
-            // No unique name derivable: a hint was set, stay open.
+            // Either a naming prompt opened (duplicate create) or no unique
+            // name was derivable (hint set); stay open both ways.
             None => return Ok((true, vec![])),
         },
     };
@@ -630,42 +697,40 @@ fn select_session(project: &crate::domain::Project) -> Action {
     }
 }
 
-/// Creates a session for the selected directory, or switches to it if a session
-/// for this exact path is already live.
+/// Creates a session for the selected directory. The picker **always
+/// creates** -- switching to an existing session is what the Sessions screen
+/// is for.
 ///
-/// The existing-session check is by **path**, not by name: renames (dedup
-/// auto-disambiguation or a custom `gr` name) move a directory's session off
-/// its basename, and a name-derived check would then create a *second*
-/// session for the same directory instead of switching to the renamed one.
-///
-/// A new session is named by the directory basename, qualified with parent
-/// components only when the basename would collide with a *different* live
-/// session (e.g. ~/Projects/foo and ~/Code/foo). Two directories sharing a
-/// basename thus get distinct session names instead of clobbering. Records the
-/// session->path mapping for disambiguation.
+/// A directory with no live session gets the managed name immediately (the
+/// directory basename, parent-qualified only as far as needed). A directory
+/// that already has a live session -- detected by **path**, not by name, so
+/// renames don't fool it -- opens a naming prompt for the duplicate instead,
+/// pre-filled with the first free numeric suffix (`foo` -> `foo2`); returns
+/// `None` in that case (the prompt drives the rest).
 fn select_directory(state: &mut AppState, project: &crate::domain::Project) -> Option<Action> {
     let project_path = project.path.clone();
 
-    // A live session already backing this directory, under whatever name it
-    // currently carries: switch to it. (Stale renamed-away names never appear
+    // A live session already backs this directory: always-create means we
+    // spawn a *second* session for it, but its name is the user's call --
+    // open the duplicate-name prompt. (Stale renamed-away names never appear
     // in `active_sessions` -- incoming updates are mapped through the rename
     // redirects.)
-    if let Some(existing) = state
-        .active_sessions
-        .iter()
-        .find(|name| {
-            state
-                .session_paths
-                .get(*name)
-                .is_some_and(|p| p == &project_path)
-        })
-        .cloned()
-    {
-        tracing::debug!(session_name = %existing, project_path = %project_path, "switching to live session backing this directory");
-        return Some(Action::SwitchSession {
-            name: existing,
-            path: PathBuf::from(project_path),
-        });
+    let backed = state.active_sessions.iter().any(|name| {
+        state
+            .session_paths
+            .get(name)
+            .is_some_and(|p| p == &project_path)
+    });
+    if backed {
+        let default = state.duplicate_name_default(&project_path);
+        tracing::debug!(project_path = %project_path, default = %default, "path already has a session; opening duplicate-name prompt");
+        state.open_prompt(
+            PromptKind::Create {
+                path: Some(project_path),
+            },
+            &default,
+        );
+        return None;
     }
 
     // Name the new session with the same formula the reconciler converges to:
@@ -695,6 +760,77 @@ fn select_directory(state: &mut AppState, project: &crate::domain::Project) -> O
         name: session_name,
         path: PathBuf::from(project_path),
     })
+}
+
+/// Detaches the highlighted session from its path (`gd`, Sessions screen
+/// only): drops the session->path record, in memory and persisted. The name
+/// is untouched -- with no path it stops being *managed*, so the reconciler
+/// treats it as fixed from now on. The session itself (and its cwd) is
+/// unaffected; only the plugin's association changes.
+#[allow(clippy::unnecessary_wraps)]
+fn do_detach(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
+    if state.screen != Screen::Sessions {
+        return Ok((false, vec![]));
+    }
+    let Some(name) = state.selected_project().map(|p| p.name.clone()) else {
+        return Ok((false, vec![]));
+    };
+    if state.session_paths.remove(&name).is_none() {
+        state.hint = Some(format!("{name} has no path attached"));
+        return Ok((true, vec![]));
+    }
+
+    tracing::debug!(session_name = %name, "detaching session from its path");
+    state.hint = Some(format!("detached {name}"));
+    state.apply_search_filter();
+    Ok((
+        true,
+        vec![Action::PostToWorker(WorkerMessage::remove_sessions(vec![
+            name,
+        ]))],
+    ))
+}
+
+/// Starts attaching the highlighted session to a path (`ga`, Sessions screen
+/// only): opens the directory picker in attach mode; `Enter` there commits
+/// via [`commit_attach`].
+#[allow(clippy::unnecessary_wraps)]
+fn do_attach_begin(state: &mut AppState) -> Result<(bool, Vec<Action>)> {
+    if state.screen != Screen::Sessions {
+        return Ok((false, vec![]));
+    }
+    let Some(name) = state.selected_project().map(|p| p.name.clone()) else {
+        return Ok((false, vec![]));
+    };
+
+    tracing::debug!(session_name = %name, "picking a path to attach");
+    state.attach_session = Some(name);
+    switch_screen(state, Screen::Picker, EditorStart::Insert);
+    Ok((true, vec![]))
+}
+
+/// Binds `path` to `session` (attach-mode Enter): records the session->path
+/// mapping, in memory and persisted, and returns to the Sessions screen. The
+/// name is untouched -- though if it happens to equal a trailing suffix of
+/// the new path, it is *managed* from now on and the reconciler will keep it
+/// minimal like any created session's name.
+#[allow(clippy::unnecessary_wraps)]
+fn commit_attach(state: &mut AppState, session: &str, path: &str) -> Result<(bool, Vec<Action>)> {
+    tracing::debug!(session_name = %session, path = %path, "attaching session to path");
+    state
+        .session_paths
+        .insert(session.to_string(), path.to_string());
+    state.attach_session = None;
+
+    switch_screen(state, Screen::Sessions, EditorStart::Normal);
+    state.hint = Some(format!("attached {session}"));
+    Ok((
+        true,
+        vec![Action::PostToWorker(WorkerMessage::record_session(
+            session.to_string(),
+            path.to_string(),
+        ))],
+    ))
 }
 
 /// Kills the highlighted session (Sessions screen only).
@@ -1010,38 +1146,79 @@ mod tests {
     }
 
     #[test]
-    fn selecting_directory_with_renamed_live_session_switches() {
-        // Regression: the session backing this directory was renamed off its
-        // basename (dedup or `gr`). Re-selecting the directory must switch to
-        // it -- a name-derived check would create a bare-named duplicate.
+    fn selecting_backed_directory_opens_duplicate_prompt() {
+        // Always-create: Enter on a directory that already has a live
+        // session -- detected by *path*, so a custom (`gr`) name doesn't
+        // fool it -- opens the duplicate-name prompt instead of switching
+        // (or bare-creating over the association).
         let path = "~/Projects/robocup-mj/austinvilla-system";
         let mut state = picker_state_with_project(path);
+        state.active_sessions.insert("web".to_string());
         state
-            .active_sessions
-            .insert("robocup-mj:austinvilla-system".to_string());
-        state.session_paths.insert(
-            "robocup-mj:austinvilla-system".to_string(),
-            path.to_string(),
-        );
+            .session_paths
+            .insert("web".to_string(), path.to_string());
         state.apply_search_filter();
 
-        let (_, actions) = do_select(&mut state).unwrap();
-        assert!(
-            matches!(
-                actions.last(),
-                Some(Action::SwitchSession { name, .. }) if name == "robocup-mj:austinvilla-system"
-            ),
-            "expected switch to the renamed session, got {actions:?}"
+        let (render, actions) = do_select(&mut state).unwrap();
+        assert!(render);
+        assert!(actions.is_empty(), "no action until the name is confirmed");
+        assert!(matches!(
+            state.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::Create { path: Some(p) }) if p == path
+        ));
+        // The custom name freed the managed rung, so the default is the
+        // plain managed name (no suffix needed).
+        assert_eq!(state.query(), "austinvilla-system");
+
+        // Confirming creates the duplicate, backed by the same directory.
+        let (_, actions) =
+            handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Enter))).unwrap();
+        let Some(Action::CreateSession { name, path: p }) = actions.last() else {
+            panic!("expected a create, got {actions:?}");
+        };
+        assert_eq!(name, "austinvilla-system");
+        assert_eq!(p.to_string_lossy(), path);
+        assert_eq!(
+            state.session_paths.get(name.as_str()).map(String::as_str),
+            Some(path)
         );
     }
 
     #[test]
-    fn selecting_directory_after_rename_targets_the_new_name() {
+    fn duplicate_prompt_default_takes_the_first_free_suffix() {
+        // Steady state: the directory's session carries the managed name, so
+        // the duplicate default is the first free numeric suffix.
+        let path = "~/Projects/robocup-mj/austinvilla-system";
+        let mut state = picker_state_with_project(path);
+        for name in ["austinvilla-system", "austinvilla-system2"] {
+            state.active_sessions.insert(name.to_string());
+        }
+        state
+            .session_paths
+            .insert("austinvilla-system".to_string(), path.to_string());
+        state.apply_search_filter();
+
+        let (_, _) = do_select(&mut state).unwrap();
+        assert_eq!(state.query(), "austinvilla-system3");
+
+        // The prompt opens in insert mode: the first Esc drops to normal,
+        // the second cancels back to the picker -- no session created, the
+        // (empty) pre-prompt query restored.
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        let (_, actions) =
+            handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        assert!(state.prompt.is_none());
+        assert_eq!(state.query(), "");
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn selecting_directory_after_rename_still_detects_the_backing_session() {
         // Phantom window right after a rename: Zellij still reports the old
-        // name. The redirect keeps the active set on the new name, so a
-        // stale update can't resurrect the old one and the switch targets the
-        // live session -- targeting the dead old name would spawn a fresh
-        // session under it.
+        // name. The redirect keeps the active set (and the re-keyed path
+        // record) on the new name, so Enter on the directory still sees it
+        // as backed and opens the duplicate prompt -- with a default that
+        // doesn't collide with the live name.
         let path = "~/Projects/robocup-mj/austinvilla-system";
         let mut state = picker_state_with_project(path);
         state
@@ -1067,13 +1244,206 @@ mod tests {
         assert!(!state.active_sessions.contains("austinvilla-system"));
 
         let (_, actions) = do_select(&mut state).unwrap();
+        assert!(actions.is_empty(), "expected the prompt, got {actions:?}");
+        assert!(matches!(
+            state.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::Create { path: Some(p) }) if p == path
+        ));
+        let default = state.query();
         assert!(
-            matches!(
-                actions.last(),
-                Some(Action::SwitchSession { name, .. }) if name == "robocup-mj:austinvilla-system"
-            ),
-            "expected switch to the live (new) name, got {actions:?}"
+            !state.active_sessions.contains(&default),
+            "default duplicate name collides with a live session: {default}"
         );
+    }
+
+    #[test]
+    fn ctrl_enter_creates_a_pathless_session_named_by_prompt() {
+        // Ctrl-Enter on the picker opens the name prompt pre-filled with the
+        // query; committing creates a session with no cwd and no
+        // session->path record (a fixed name from birth).
+        let mut state = picker_state_with_project("~/Projects/demo");
+        state.current_session = Some("origin".to_string());
+        state.active_sessions.insert("origin".to_string());
+        for ch in "scratch/pad".chars() {
+            handle_event(&mut state, &Event::Key(KeyPress::ch(ch))).unwrap();
+        }
+
+        let ctrl_enter = KeyPress {
+            code: KeyCode::Enter,
+            ctrl: true,
+        };
+        let (render, actions) = handle_event(&mut state, &Event::Key(ctrl_enter)).unwrap();
+        assert!(render);
+        assert!(actions.is_empty());
+        assert!(matches!(
+            state.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::Create { path: None })
+        ));
+        assert_eq!(state.query(), "scratch/pad");
+
+        let (_, actions) =
+            handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Enter))).unwrap();
+        // Typed `/` normalizes to `:`; the create carries no path, no
+        // RecordSession is emitted, and no path record exists in memory --
+        // but the leaving session is still marked as last.
+        let Some(Action::CreateSession { name, path }) = actions.last() else {
+            panic!("expected a create, got {actions:?}");
+        };
+        assert_eq!(name, "scratch:pad");
+        assert!(path.as_os_str().is_empty());
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, Action::PostToWorker(WorkerMessage::RecordSession { .. }))));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::PostToWorker(WorkerMessage::SetLastSession { name, .. }) if name == "origin"
+        )));
+        assert!(!state.session_paths.contains_key("scratch:pad"));
+    }
+
+    #[test]
+    fn ctrl_enter_on_sessions_screen_is_inert() {
+        let mut state = empty_state();
+        state.active_sessions.insert("abc".to_string());
+        state.apply_search_filter();
+
+        let ctrl_enter = KeyPress {
+            code: KeyCode::Enter,
+            ctrl: true,
+        };
+        let (render, actions) = handle_event(&mut state, &Event::Key(ctrl_enter)).unwrap();
+        assert!(!render);
+        assert!(actions.is_empty());
+        assert!(state.prompt.is_none());
+    }
+
+    #[test]
+    fn detach_drops_the_path_record_and_fixes_the_name() {
+        // gd on a managed session: the record is dropped (memory +
+        // persisted) and the name -- unchanged -- is fixed from now on, so
+        // the reconciler stops de-escalating it.
+        let mut state = empty_state();
+        state.active_sessions.insert("cur".to_string());
+        state.active_sessions.insert("Projects:foo".to_string());
+        state
+            .session_paths
+            .insert("Projects:foo".to_string(), "~/Projects/foo".to_string());
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+        // Sanity: managed and over-qualified, so the reconciler wants to
+        // shrink it.
+        assert!(!state.reconcile_names().is_empty());
+
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("Projects:foo")
+        );
+        handle_event(&mut state, &Event::Key(KeyPress::ch('g'))).unwrap();
+        let (render, actions) = handle_event(&mut state, &Event::Key(KeyPress::ch('d'))).unwrap();
+        assert!(render);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::PostToWorker(WorkerMessage::RemoveSessions { names, .. })
+                if names == &vec!["Projects:foo".to_string()]
+        )));
+        assert!(!state.session_paths.contains_key("Projects:foo"));
+        assert!(
+            state.active_sessions.contains("Projects:foo"),
+            "session must stay alive"
+        );
+        assert!(
+            state.reconcile_names().is_empty(),
+            "a detached name must be fixed (hands-off)"
+        );
+
+        // gd again: nothing to detach, just a hint.
+        handle_event(&mut state, &Event::Key(KeyPress::ch('g'))).unwrap();
+        let (_, actions) = handle_event(&mut state, &Event::Key(KeyPress::ch('d'))).unwrap();
+        assert!(actions.is_empty());
+        assert!(state.hint.as_deref().is_some_and(|h| h.contains("no path")));
+    }
+
+    #[test]
+    fn attach_records_the_picked_path_and_keeps_the_name() {
+        // ga on a session opens the picker in attach mode; Enter on a
+        // directory records the association (memory + persisted) without
+        // renaming or switching anywhere.
+        let mut state = AppState::new(
+            vec![Project::new(
+                "~/Projects/demo".to_string(),
+                "demo".to_string(),
+            )],
+            Theme::default(),
+        );
+        state.screen = Screen::Sessions;
+        state.active_sessions.insert("cur".to_string());
+        state.active_sessions.insert("orphan".to_string());
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        assert_eq!(
+            state.selected_project().map(|p| p.name.as_str()),
+            Some("orphan")
+        );
+        handle_event(&mut state, &Event::Key(KeyPress::ch('g'))).unwrap();
+        let (render, _) = handle_event(&mut state, &Event::Key(KeyPress::ch('a'))).unwrap();
+        assert!(render);
+        assert_eq!(state.screen, Screen::Picker);
+        assert_eq!(state.attach_session.as_deref(), Some("orphan"));
+
+        // Enter on the (only) directory row commits the attachment.
+        let (_, actions) =
+            handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Enter))).unwrap();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::PostToWorker(WorkerMessage::RecordSession { name, project_path, .. })
+                if name == "orphan" && project_path == "~/Projects/demo"
+        )));
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                Action::SwitchSession { .. } | Action::CreateSession { .. }
+            )),
+            "attach must not switch or create: {actions:?}"
+        );
+        assert_eq!(state.screen, Screen::Sessions);
+        assert!(state.attach_session.is_none());
+        assert_eq!(
+            state.session_paths.get("orphan").map(String::as_str),
+            Some("~/Projects/demo")
+        );
+        // The name is untouched.
+        assert!(state.active_sessions.contains("orphan"));
+    }
+
+    #[test]
+    fn attach_mode_esc_cancels_back_to_sessions() {
+        let mut state = AppState::new(
+            vec![Project::new(
+                "~/Projects/demo".to_string(),
+                "demo".to_string(),
+            )],
+            Theme::default(),
+        );
+        state.screen = Screen::Sessions;
+        state.active_sessions.insert("orphan".to_string());
+        state.apply_search_filter();
+
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('g'))).unwrap();
+        handle_event(&mut state, &Event::Key(KeyPress::ch('a'))).unwrap();
+        assert_eq!(state.attach_session.as_deref(), Some("orphan"));
+
+        // Attach picker opens in insert; Esc -> normal, Esc -> abandon.
+        handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        let (_, actions) =
+            handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Esc))).unwrap();
+        assert!(actions.is_empty());
+        assert_eq!(state.screen, Screen::Sessions);
+        assert!(state.attach_session.is_none());
+        assert!(state.session_paths.get("orphan").is_none());
     }
 
     #[test]
@@ -1390,7 +1760,7 @@ mod tests {
         // gr opens the prompt; type a new name and commit.
         handle_event(&mut state, &Event::Key(KeyPress::ch('g'))).unwrap();
         handle_event(&mut state, &Event::Key(KeyPress::ch('r'))).unwrap();
-        assert!(state.rename_prompt.is_some());
+        assert!(state.prompt.is_some());
         state.editor.set_text("fancy");
         let (_, actions) =
             handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Enter))).unwrap();
@@ -1404,7 +1774,7 @@ mod tests {
             !actions.iter().any(|a| matches!(a, Action::PostToWorker(_))),
             "persistence must wait for RenameCompleted: {actions:?}"
         );
-        assert!(state.rename_prompt.is_none());
+        assert!(state.prompt.is_none());
         // The rename applied optimistically: the row already shows the new name.
         assert!(state.active_sessions.contains("fancy"));
         assert!(!state.active_sessions.contains("other"));
@@ -1744,10 +2114,10 @@ mod tests {
         state.move_selection_up(); // onto the pinned current row
         handle_event(&mut state, &Event::Key(KeyPress::ch('g'))).unwrap();
         handle_event(&mut state, &Event::Key(KeyPress::ch('r'))).unwrap();
-        assert!(state
-            .rename_prompt
-            .as_ref()
-            .is_some_and(|target| target.is_current));
+        assert!(state.prompt.as_ref().is_some_and(|p| matches!(
+            &p.kind,
+            PromptKind::Rename(target) if target.is_current
+        )));
         state.editor.set_text("My/Thing");
         let (_, actions) =
             handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Enter))).unwrap();
