@@ -694,10 +694,16 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
     });
 
     // With the AMRL twin now custom-named, the robocup session's qualified
-    // name is no longer strictly needed -- but Zellij refuses a CLI rename
-    // back to a name the session's server remembers carrying, so the
-    // reconciler tries once, parks the pair, and the name stays qualified
-    // (no retry storm, nothing reverts).
+    // name is no longer needed and the reconciler de-escalates it eagerly.
+    // Zellij initially refuses the CLI rename back to a name the session's
+    // server has carried (a ghost entry in its peer-session cache), so the
+    // first attempt fails -- which triggers the remote cache flush (headless
+    // session-manager piped into that session) and the retried rename lands
+    // a tick or two later, all WITHOUT visiting the session.
+    w.wait_sessions("w1", "de-escalation lands after the cache flush", |names| {
+        names.iter().any(|n| n == "austinvilla-system")
+            && !names.iter().any(|n| n == "robocup-mj:austinvilla-system")
+    });
     sleep(SETTLE);
     let mut names = w.sessions();
     names.sort();
@@ -706,7 +712,7 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
         vec![
             "AMRL:austinvilla-system1".to_string(),
             "alpha".to_string(),
-            "robocup-mj:austinvilla-system".to_string(),
+            "austinvilla-system".to_string(),
         ],
         "unexpected names after the custom rename"
     );
@@ -724,14 +730,7 @@ fn recreate_after_rename_switches_instead_of_duplicating() {
     w.key("w1", "Enter");
     sleep(Duration::from_millis(800));
 
-    // Convergence-on-visit: now that the robocup session is current, the
-    // parked de-escalation applies through the native rename API (which
-    // Zellij doesn't gate), shrinking the name back to the bare basename.
     w.open_plugin("w1");
-    w.wait_sessions("w1", "de-escalation converges on visit", |names| {
-        names.iter().any(|n| n == "austinvilla-system")
-            && !names.iter().any(|n| n == "robocup-mj:austinvilla-system")
-    });
     w.wait_until("w1", "attached to the robocup session", |c| {
         c.contains("* austinvilla-system")
     });

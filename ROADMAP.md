@@ -39,9 +39,13 @@ in a nested bullet under the item.
     = managed); one reconciler keeps managed names minimal: escalates on new collisions,
     de-escalates when they disappear; custom/orphan/external names are never touched
   - zellij quirks handled: rename collisions are NOT validated by zellij (silently clobbers
-    the target's socket — we pre-validate every rename); a session's server remembers its
-    former names and refuses CLI renames back to one — parked after one attempt, converges
-    natively next time that session is current
+    the target's socket — we pre-validate every rename); renames back to a former name are
+    refused because the server's peer_sessions_cache leaks a ghost self-entry that only a
+    plugin calling get_session_list() inside that session rebuilds — on first refusal we
+    flush it remotely (headless builtin session-manager via `zellij pipe`) and retry; parked
+    with a hint after 5 failed attempts (root cause verified in zellij 0.44.3 source:
+    screen.rs RenameSession never removes the old self-entry; upstream fix is a one-liner,
+    not filed yet)
   - peer-cache staleness: old→new rename redirects (in-memory + persisted tombstones)
     map stale session lists, so no phantom rows and no reconcile churn
 - [ ] Pathless session creation

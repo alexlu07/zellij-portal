@@ -105,4 +105,23 @@ pub enum Action {
         /// prompt); echoed back on `Event::RenameCompleted`.
         auto: bool,
     },
+
+    /// Flushes a *another* session's stale peer-session cache by launching
+    /// Zellij's builtin session-manager headlessly inside it:
+    /// `zellij --session <session> pipe --plugin zellij:session-manager`.
+    ///
+    /// Zellij's rename validator checks that cache, and the cache leaks a
+    /// ghost entry for every name the session itself has carried -- which is
+    /// why renaming a session back to a former name (de-escalation!) fails
+    /// with "A session by this name already exists". The cache is only
+    /// rebuilt when a plugin *inside that session* calls
+    /// `get_session_list()`; a pipe-launched session-manager does exactly
+    /// that on load (no pane, no permission prompt -- builtins are
+    /// pre-granted) and keeps polling every second, so the target server's
+    /// cache stays fresh from then on. Fired on the first refusal of a CLI
+    /// rename; the rename itself is simply retried on subsequent polls.
+    FlushSessionCache {
+        /// Current name of the session whose server cache to flush.
+        session: String,
+    },
 }

@@ -288,10 +288,17 @@ without a directory) is never auto-renamed; other names escalate around it.
 
 `gr` renames any session immediately, current or not. Typed `/` becomes `:`.
 
-One Zellij quirk: a session's server remembers every name that session has
-carried and refuses a CLI rename back to one. When that happens the plugin
-parks the rename instead of retrying; the name still converges the next time
-you're inside that session (the current-session rename API isn't gated).
+One Zellij quirk (0.44.x): a session's server leaks a *ghost* cache entry
+for every name that session has carried, and its rename validator checks
+that cache -- so renaming a session back to a former name (which is exactly
+what de-escalation does) is refused with "A session by this name already
+exists". The cache is only rebuilt when a plugin inside that session calls
+`get_session_list()`. On the first refusal the plugin therefore flushes it
+remotely -- launching Zellij's builtin session-manager headlessly in the
+target session via `zellij pipe` (no pane, no prompt) -- and simply retries;
+the rename lands a second or two later. A rename that keeps failing for
+some other reason (e.g. `zellij` not on the server's PATH) is parked after
+a few attempts and surfaced as a hint.
 
 ## Development
 

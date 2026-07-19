@@ -304,8 +304,25 @@ impl ZellijPlugin for State {
                 }
             }
             zellij_tile::prelude::Event::RunCommandResult(exit_code, stdout, stderr, context) => {
-                Self::map_rename_result_event(exit_code, &stderr, &context)
-                    .unwrap_or_else(|| self.map_command_result_event(exit_code, stdout, stderr))
+                match context.get("purpose").map(String::as_str) {
+                    Some("rename") => {
+                        match Self::map_rename_result_event(exit_code, &stderr, &context) {
+                            Some(event) => event,
+                            None => return false,
+                        }
+                    }
+                    Some("flush") => {
+                        // Fire-and-forget; nothing to update. A failure only
+                        // matters as a diagnostic (the rename retries will
+                        // hit the cap and surface a hint on their own).
+                        if exit_code != Some(0) {
+                            let error = String::from_utf8_lossy(&stderr);
+                            tracing::warn!(exit_code = ?exit_code, error = %error, "peer-cache flush pipe failed");
+                        }
+                        return false;
+                    }
+                    _ => self.map_command_result_event(exit_code, stdout, stderr),
+                }
             }
             zellij_tile::prelude::Event::SessionUpdate(session_infos, _resurrectable_sessions) => {
                 // Subscription-emitted: possibly partial (non-authoritative).
@@ -556,16 +573,13 @@ impl State {
     }
 
     /// Maps a `RunCommandResult` carrying a CLI-rename context (see
-    /// `Action::RenameSessionCli`) to `Event::RenameCompleted`, or `None` when
-    /// the result belongs to something else (a filesystem scan).
+    /// `Action::RenameSessionCli`, dispatched by `purpose` at the call site)
+    /// to `Event::RenameCompleted`, or `None` on a malformed context.
     fn map_rename_result_event(
         exit_code: Option<i32>,
         stderr: &[u8],
         context: &BTreeMap<String, String>,
     ) -> Option<Event> {
-        if context.get("purpose").map(String::as_str) != Some("rename") {
-            return None;
-        }
         let old = context.get("old")?.clone();
         let new = context.get("new")?.clone();
         let auto = context.get("auto").map(String::as_str) == Some("true");
@@ -784,6 +798,33 @@ impl State {
                 .into();
                 run_command(
                     &["zellij", "--session", old, "action", "rename-session", new],
+                    context,
+                );
+            }
+            Action::FlushSessionCache { ref session } => {
+                // Launch the builtin session-manager headlessly in the target
+                // session: its `load()` calls `get_session_list()`, which is
+                // the only thing that rebuilds that server's stale
+                // peer-session cache (whose ghost entries are what refused
+                // our rename -- see the action's doc). `run_command` runs the
+                // pipe with stdin closed, so the CLI exits immediately after
+                // delivering.
+                tracing::debug!(session = %session, "flushing peer-session cache via headless session-manager");
+                let context: BTreeMap<String, String> =
+                    [("purpose".to_string(), "flush".to_string())].into();
+                run_command(
+                    &[
+                        "zellij",
+                        "--session",
+                        session,
+                        "pipe",
+                        "--plugin",
+                        "zellij:session-manager",
+                        "--name",
+                        "zessionizer-flush",
+                        "--",
+                        "flush",
+                    ],
                     context,
                 );
             }

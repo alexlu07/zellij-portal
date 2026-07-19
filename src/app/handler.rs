@@ -15,7 +15,7 @@
 
 use crate::app::editor::{Dir, EditorOutcome, KeyPress, ListCmd};
 use crate::app::modes::Screen;
-use crate::app::state::RenameOp;
+use crate::app::state::{RenameOp, MAX_RENAME_ATTEMPTS};
 use crate::app::{Action, AppState};
 use crate::domain::error::Result;
 use crate::domain::{managed_target, to_real_session_name};
@@ -61,8 +61,9 @@ pub enum Event {
         /// Whether the CLI command exited successfully.
         success: bool,
         /// Whether the rename was issued by the reconciler (`true`) or typed
-        /// by the user in the `gr` prompt (`false`). Auto failures park
-        /// silently; user failures surface a hint.
+        /// by the user in the `gr` prompt (`false`). Failed manual renames
+        /// are queued for retry (`AppState::pending_manual_renames`); failed
+        /// auto renames regenerate from the reconciler on the next snapshot.
         auto: bool,
     },
 
@@ -161,8 +162,11 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
             // Keep managed names minimal (escalate around new collisions,
             // shrink when one disappears). Only a complete snapshot is a safe
             // basis: a partial view would de-escalate over unseen twins.
+            // Refused manual (gr) renames awaiting retry ride the same tick.
             let actions = if *authoritative {
-                reconcile_actions(state)
+                let mut actions = reconcile_actions(state);
+                actions.extend(retry_manual_renames(state));
+                actions
             } else {
                 vec![]
             };
@@ -180,20 +184,42 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
                 // now that it stuck, persist the re-keyed records and the
                 // redirect tombstone (so a fresh instance opening within the
                 // stale window also maps the old name to the new one).
+                state.rename_failures.remove(&(old.clone(), new.clone()));
                 Ok((false, persist_rename_actions(state, old, new)))
             } else {
-                // Zellij refuses a CLI rename back to a name the target's
-                // server remembers carrying. Revert and park the pair so the
-                // reconciler doesn't retry every poll tick; the name still
-                // converges natively once that session is current. Only a
-                // user-initiated (gr) failure warrants a visible hint.
-                tracing::warn!(old = %old, new = %new, auto = auto, "CLI rename refused; reverting and parking");
+                // Zellij refused -- almost always its ghost-name cache leak
+                // (see `AppState::rename_failures`). Revert the optimistic
+                // state, flush the target server's cache on the first
+                // refusal, and let the retry machinery re-issue the rename
+                // on subsequent polls: reconciler renames regenerate on
+                // their own, manual (gr) ones through the pending queue.
+                // The attempt cap parks pairs that keep failing for some
+                // other reason.
                 state.apply_rename(new, old);
-                state.failed_renames.insert((old.clone(), new.clone()));
-                if !auto {
-                    state.hint = Some(format!("zellij refused to rename {old} to {new}"));
+                let attempts = state
+                    .rename_failures
+                    .entry((old.clone(), new.clone()))
+                    .and_modify(|n| *n += 1)
+                    .or_insert(1)
+                    .to_owned();
+                tracing::warn!(old = %old, new = %new, auto = auto, attempts = attempts, "CLI rename refused; reverting");
+
+                let mut actions = vec![];
+                if attempts == 1 {
+                    actions.push(Action::FlushSessionCache {
+                        session: old.clone(),
+                    });
                 }
-                Ok((true, vec![]))
+                if attempts >= MAX_RENAME_ATTEMPTS {
+                    state.hint = Some(format!("zellij keeps refusing to rename {old} to {new}"));
+                } else if !auto {
+                    state.pending_manual_renames.push(RenameOp {
+                        old: old.clone(),
+                        new: new.clone(),
+                        is_current: false,
+                    });
+                }
+                Ok((true, actions))
             }
         }
         Event::ProjectsScanned { directories } => {
@@ -440,6 +466,24 @@ fn reconcile_actions(state: &mut AppState) -> Vec<Action> {
     let ops = state.reconcile_names();
     ops.iter()
         .flat_map(|op| issue_rename(state, op, true))
+        .collect()
+}
+
+/// Re-issues refused manual (`gr`) renames queued by the `RenameCompleted`
+/// failure arm, dropping any that are no longer valid (source gone, target
+/// taken by a live session, or attempt cap reached).
+fn retry_manual_renames(state: &mut AppState) -> Vec<Action> {
+    let pending = std::mem::take(&mut state.pending_manual_renames);
+    pending
+        .into_iter()
+        .filter(|op| {
+            state.active_sessions.contains(&op.old)
+                && !state.active_sessions.contains(&op.new)
+                && state.rename_attempts(&op.old, &op.new) < MAX_RENAME_ATTEMPTS
+        })
+        .collect::<Vec<_>>()
+        .iter()
+        .flat_map(|op| issue_rename(state, op, false))
         .collect()
 }
 
@@ -1347,10 +1391,11 @@ mod tests {
     }
 
     #[test]
-    fn refused_auto_rename_is_parked_and_not_retried() {
-        // A de-escalation the CLI refused must not be re-issued every poll
-        // tick -- but the native path (once the session is current) stays
-        // available, which is how the name eventually converges.
+    fn refused_auto_rename_flushes_then_retries_until_capped() {
+        // A refused de-escalation flushes the target's peer-session cache
+        // (the ghost-name leak that caused the refusal) exactly once, keeps
+        // being re-issued by the reconciler on subsequent snapshots, and is
+        // parked with a hint only when the attempt cap is reached.
         let mut state = empty_state();
         state.active_sessions.insert("Projects:foo".to_string());
         state
@@ -1358,40 +1403,115 @@ mod tests {
             .insert("Projects:foo".to_string(), "~/Projects/foo".to_string());
         state.apply_search_filter();
 
-        // The reconciler shrinks the lone qualified name via the CLI.
-        let actions = reconcile_actions(&mut state);
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::RenameSessionCli { old, new, auto: true }
-                    if old == "Projects:foo" && new == "foo"
-            )),
-            "expected a CLI de-escalation: {actions:?}"
-        );
+        let refusal = Event::RenameCompleted {
+            old: "Projects:foo".to_string(),
+            new: "foo".to_string(),
+            success: false,
+            auto: true,
+        };
 
-        // Zellij refuses; the failure reverts and parks the pair (auto => no
-        // hint).
-        handle_event(
-            &mut state,
-            &Event::RenameCompleted {
-                old: "Projects:foo".to_string(),
-                new: "foo".to_string(),
-                success: false,
-                auto: true,
-            },
-        )
-        .unwrap();
-        assert!(state.hint.is_none());
+        for attempt in 1..=MAX_RENAME_ATTEMPTS {
+            // The reconciler (re-)issues the CLI de-escalation.
+            let actions = reconcile_actions(&mut state);
+            assert!(
+                actions.iter().any(|a| matches!(
+                    a,
+                    Action::RenameSessionCli { old, new, auto: true }
+                        if old == "Projects:foo" && new == "foo"
+                )),
+                "attempt {attempt}: expected a CLI de-escalation: {actions:?}"
+            );
+
+            let (_, actions) = handle_event(&mut state, &refusal).unwrap();
+            let flushed = actions.iter().any(|a| {
+                matches!(
+                    a,
+                    Action::FlushSessionCache { session } if session == "Projects:foo"
+                )
+            });
+            assert_eq!(
+                flushed,
+                attempt == 1,
+                "cache flush must fire exactly once, on the first refusal"
+            );
+            // Refusal reverts the optimistic rename.
+            assert!(state.active_sessions.contains("Projects:foo"));
+        }
+
+        // Cap reached: parked, and the stuck name is surfaced.
         assert!(
             state.reconcile_names().is_empty(),
-            "parked rename was re-issued"
+            "capped rename was re-issued"
         );
+        assert!(state.hint.is_some());
 
-        // Once the session is current, the native path is exempt.
+        // The native path (current session) is never parked.
         state.current_session = Some("Projects:foo".to_string());
         let ops = state.reconcile_names();
         assert_eq!(ops.len(), 1, "native de-escalation must not be parked");
         assert!(ops[0].is_current);
+    }
+
+    #[test]
+    fn refused_manual_rename_is_requeued_and_success_clears_the_count() {
+        // A refused gr rename can't be regenerated by the reconciler, so it
+        // is queued and re-issued on the next authoritative snapshot; the
+        // eventual success clears its failure count.
+        let mut state = empty_state();
+        state.active_sessions.insert("cur".to_string());
+        state.active_sessions.insert("other".to_string());
+        state.current_session = Some("cur".to_string());
+        state.apply_search_filter();
+
+        state.apply_rename("other", "fancy");
+        let (_, actions) = handle_event(
+            &mut state,
+            &Event::RenameCompleted {
+                old: "other".to_string(),
+                new: "fancy".to_string(),
+                success: false,
+                auto: false,
+            },
+        )
+        .unwrap();
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, Action::FlushSessionCache { session } if session == "other")));
+        // No hint yet -- the retry machinery gets its chance first.
+        assert!(state.hint.is_none());
+
+        // The next authoritative snapshot re-issues the manual rename.
+        let (_, actions) = handle_event(
+            &mut state,
+            &Event::SessionUpdate {
+                active_sessions: HashSet::from(["cur".to_string(), "other".to_string()]),
+                current_session: Some("cur".to_string()),
+                authoritative: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::RenameSessionCli { old, new, auto: false }
+                    if old == "other" && new == "fancy"
+            )),
+            "queued manual rename must be re-issued: {actions:?}"
+        );
+        assert!(state.pending_manual_renames.is_empty());
+
+        // This time it lands: the failure count is cleared.
+        handle_event(
+            &mut state,
+            &Event::RenameCompleted {
+                old: "other".to_string(),
+                new: "fancy".to_string(),
+                success: true,
+                auto: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.rename_attempts("other", "fancy"), 0);
     }
 
     #[test]
@@ -1415,10 +1535,15 @@ mod tests {
         )
         .unwrap();
         assert!(render);
-        assert!(actions.is_empty());
+        // First refusal: flush the target's peer cache and queue a retry
+        // instead of hinting.
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, Action::FlushSessionCache { session } if session == "other")));
         assert!(state.active_sessions.contains("other"));
         assert!(!state.active_sessions.contains("fancy"));
-        assert!(state.hint.is_some());
+        assert!(state.hint.is_none());
+        assert_eq!(state.pending_manual_renames.len(), 1);
     }
 
     #[test]
