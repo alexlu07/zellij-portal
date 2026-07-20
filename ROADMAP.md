@@ -88,6 +88,7 @@ in a nested bullet under the item.
 - [ ] Theme rework: individually addressable color slots
   - many UI elements currently share the same theme config slot, so they can't be
     styled independently; give each element its own slot (with sensible fallbacks)
+- [ ] Fix git history
 - [ ] Faster initial session loading
   - ~1s of inaccurate data after open: startup `get_session_list()` returns partial data while
     zellij's peer cache is cold; first accurate snapshot arrives at the 1s Timer poll
