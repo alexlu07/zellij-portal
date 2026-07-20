@@ -81,9 +81,13 @@ in a nested bullet under the item.
     name is kept, and is managed again only if it equals the new path's tail)
   - prompts share one inline editor (`Prompt`/`PromptKind` in state); canceling any
     prompt now restores the query it replaced
-- [ ] Fix insert-mode cursor hiding the character under it
-  - the thin `▏` caret is drawn *over* the cursor cell, so the character there visually
-    disappears — looks like a deletion; caret must not replace the char it sits on
+- [x] Fix insert-mode cursor hiding the character under it
+  - the caret is now embedded in the text flow with its own cell (`a▏bc`, tail shifts
+    right) instead of overlaying — and thus hiding — the character at the cursor;
+    block cursors (normal/replace/visual) still overlay their cell
+- [ ] Theme rework: individually addressable color slots
+  - many UI elements currently share the same theme config slot, so they can't be
+    styled independently; give each element its own slot (with sensible fallbacks)
 - [ ] Faster initial session loading
   - ~1s of inaccurate data after open: startup `get_session_list()` returns partial data while
     zellij's peer cache is cold; first accurate snapshot arrives at the 1s Timer poll

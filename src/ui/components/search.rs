@@ -46,8 +46,18 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
 
     // Scroll the text window so the cursor cell stays visible (the prompt
     // scrolls off with the text, like any single-line input).
-    let search_text = format!("{}{}", search.prefix, search.query);
+    let mut search_text = format!("{}{}", search.prefix, search.query);
     let cursor_cell = search.prefix.chars().count() + search.cursor;
+    // The insert-mode caret occupies its own cell, shifting the tail right
+    // (`a▏bc`), so the character at the cursor stays visible. Block cursors
+    // are overlaid on their cell by `render_cursor` instead.
+    if !search.block_cursor && search.selection.is_none() {
+        let byte = search_text
+            .char_indices()
+            .nth(cursor_cell)
+            .map_or(search_text.len(), |(i, _)| i);
+        search_text.insert(byte, '\u{258f}');
+    }
     let offset = cursor_cell.saturating_sub(text_area.saturating_sub(1));
     let shown: String = search_text.chars().skip(offset).take(text_area).collect();
     let text_len = shown.chars().count();
@@ -94,12 +104,13 @@ const fn badge_bg(mode: ModeBadge, theme: &Theme) -> zellij_tile::prelude::Palet
 /// Overlays the editor cursor (and any visual selection) on the already-drawn
 /// query line.
 ///
-/// In visual mode the whole selected span is reverse-highlighted. Otherwise a
-/// single cursor cell is drawn: a reverse-video block in normal/replace mode,
-/// or a thin vertical bar (`▏`) for the insert-mode caret. `text_area` is the
-/// width available for text (the badge occupies the rest) and `offset` is the
-/// horizontal scroll of the text window; overlays outside the visible window
-/// are skipped rather than drawn over the badge or borders.
+/// In visual mode the whole selected span is reverse-highlighted. In
+/// normal/replace mode a reverse-video block is drawn over the cursor cell.
+/// The insert-mode caret needs no overlay: it is embedded in the text itself
+/// (see `render_search_bar`). `text_area` is the width available for text (the
+/// badge occupies the rest) and `offset` is the horizontal scroll of the text
+/// window; overlays outside the visible window are skipped rather than drawn
+/// over the badge or borders.
 fn render_cursor(row: usize, search: &SearchBarInfo, text_area: usize, offset: usize) {
     // First content column inside the box: MARGIN spaces, then the "│" border.
     let content_start = SEARCH_BOX_MARGIN + 2; // 1-indexed column of the first inner cell
@@ -121,17 +132,14 @@ fn render_cursor(row: usize, search: &SearchBarInfo, text_area: usize, offset: u
         return;
     }
 
+    if !search.block_cursor {
+        return; // insert-mode caret is already embedded in the text
+    }
     let cell = prefix_len + search.cursor;
     if cell < offset || cell - offset >= text_area {
         return; // outside the visible window; skip overlay
     }
     position_cursor(row, content_start + (cell - offset));
-
-    if search.block_cursor {
-        let ch = search.query.chars().nth(search.cursor).unwrap_or(' ');
-        print!("\u{1b}[7m{ch}\u{1b}[0m");
-    } else {
-        // Insert-mode caret: a thin vertical bar sitting before the next char.
-        print!("\u{258f}");
-    }
+    let ch = search.query.chars().nth(search.cursor).unwrap_or(' ');
+    print!("\u{1b}[7m{ch}\u{1b}[0m");
 }
