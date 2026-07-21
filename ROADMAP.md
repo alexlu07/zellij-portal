@@ -139,10 +139,19 @@ in a nested bullet under the item.
     dbd06af/4a057fa). Those deletion commits carry the reasoning for why the
     TTL-and-retry approach was wrong -- squashing yields a history where tombstones
     never existed, which reads cleaner and teaches nothing
-- [ ] Faster initial session loading
-  - ~1s of inaccurate data after open: startup `get_session_list()` returns partial data while
-    zellij's peer cache is cold; first accurate snapshot arrives at the 1s Timer poll
-  - idea: rapid early polls (~100–200ms) until an authoritative snapshot lands, then back off
+- [x] Faster initial session loading — obsoleted by the socket-dir rewrite, not built
+  - the premise ("first accurate snapshot arrives at the 1s Timer poll") stopped being
+    true when session names moved to `zellij list-sessions`: `handle_permission_result`
+    now issues `Action::ListSessions` at open, so the first authoritative list lands in
+    ~20-30ms, not ~1s. The rapid-early-poll idea would have encoded a guessed interval
+    (~100-200ms) to solve a window that no longer exists
+  - residual, unmeasured visually: the synchronous `get_session_list()` at open still
+    dispatches its (cold, possibly own-session-only) snapshot for the first paint, so
+    there may be a ~25ms flash before the CLI listing replaces it. That call can't just
+    be deleted — it also primes the peer cache and is the only source of
+    `is_current_session` — but its *dispatch* could be dropped in favor of a loading
+    frame. Not done: trading a graceful degradation path for ~25ms needs a measurement
+    first, and nobody has reported seeing the flash
 
 ## Ideas / unscoped
 
