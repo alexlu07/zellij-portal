@@ -532,7 +532,7 @@ impl State {
 
                 match get_session_list() {
                     Ok(snapshot) => {
-                        let event = Self::map_session_update_event(&snapshot.live_sessions, true);
+                        let event = Self::map_session_update_event(&snapshot.live_sessions);
                         self.dispatch(&event)
                     }
                     Err(e) => {
@@ -654,17 +654,12 @@ impl State {
         }
     }
 
-    /// Maps session update events to application events.
+    /// Maps a `get_session_list()` snapshot to a session-update event.
     ///
-    /// `authoritative` distinguishes complete snapshots (`get_session_list()`
-    /// results) from Zellij's subscription-emitted updates, which can carry
-    /// only the current session until the host's peer cache warms up. Partial
-    /// updates must never remove sessions from the app's view (see the
-    /// `Event::SessionUpdate` docs).
-    fn map_session_update_event(
-        session_infos: &[zellij_tile::prelude::SessionInfo],
-        authoritative: bool,
-    ) -> Event {
+    /// Only used for the first paint at startup, so the list isn't empty while
+    /// the authoritative CLI listing (~20-30ms) is in flight. It is served from
+    /// the peer cache and may be briefly stale; the listing overwrites it.
+    fn map_session_update_event(session_infos: &[zellij_tile::prelude::SessionInfo]) -> Event {
         tracing::debug!(session_count = session_infos.len(), "session update event");
         let active_sessions = session_infos.iter().map(|s| s.name.clone()).collect();
         let current_session = session_infos
@@ -674,7 +669,6 @@ impl State {
         Event::SessionUpdate {
             active_sessions,
             current_session,
-            authoritative,
         }
     }
 
@@ -716,7 +710,6 @@ impl State {
         Some(Event::SessionUpdate {
             active_sessions,
             current_session,
-            authoritative: true,
         })
     }
 

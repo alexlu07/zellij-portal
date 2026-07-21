@@ -113,22 +113,6 @@ pub struct AppState {
     /// back" is then a single `Enter`).
     pub last_session: Option<String>,
 
-    /// Fresh rename redirects: old session name -> the name it was renamed to.
-    ///
-    /// Renames are applied **eagerly** (native API for the current session,
-    /// `zellij --session <old> action rename-session <new>` for any other),
-    /// but Zellij's peer-session cache keeps reporting a renamed session under
-    /// its old name for a few seconds -- in `get_session_list` snapshots and
-    /// subscription updates alike. Incoming session lists are mapped through
-    /// these redirects (old replaced by new, see
-    /// [`ingest_session_names`](Self::ingest_session_names)) so the app never
-    /// sees a half-renamed world: no phantom rows, and the name reconciler
-    /// never re-issues or reacts to a rename that is merely still propagating.
-    /// Entries are dropped once an update reports the new name itself, and are
-    /// also persisted as expiring tombstones so a fresh instance opening
-    /// within the stale window inherits them.
-    pub renamed: HashMap<String, String>,
-
     /// Failed-attempt counts for refused CLI renames, keyed by `(old, new)`.
     ///
     /// Zellij's rename validator checks the target server's in-memory
@@ -258,7 +242,6 @@ impl AppState {
             session_paths: HashMap::new(),
             current_session: None,
             last_session: None,
-            renamed: HashMap::new(),
             rename_failures: HashMap::new(),
             pending_manual_renames: vec![],
             prompt: None,
@@ -455,23 +438,6 @@ impl AppState {
                     is_current,
                 })
             })
-            .collect()
-    }
-
-    /// Maps an incoming session-name set through the fresh rename redirects
-    /// ([`renamed`](Self::renamed)), so a stale update still carrying a
-    /// renamed session's old name is seen under its new name instead.
-    /// Redirects are kept single-hop by [`apply_rename`](Self::apply_rename)
-    /// (path compression), so one lookup suffices. A redirect whose new name
-    /// shows up on its own -- Zellij's cache has converged -- is finished and
-    /// dropped.
-    pub fn ingest_session_names(&mut self, names: &HashSet<String>) -> HashSet<String> {
-        self.renamed
-            .retain(|old, new| !names.contains(new) || names.contains(old));
-
-        names
-            .iter()
-            .map(|name| self.renamed.get(name).unwrap_or(name).clone())
             .collect()
     }
 
@@ -772,20 +738,18 @@ impl AppState {
     }
 
     /// Applies a rename of `old` -> `new` to all in-memory session references
-    /// (path record, active set, current/last markers, rename redirects) and
-    /// re-filters. Called when the runtime issues an eager rename (and, with
-    /// the arguments swapped, to revert one that failed).
+    /// (path record, active set, current/last markers) and re-filters. Called
+    /// when the runtime issues an eager rename (and, with the arguments
+    /// swapped, to revert one that failed).
     ///
-    /// Redirects are path-compressed here: an existing redirect pointing *to*
-    /// `old` is rewritten to point to `new`, and identity redirects are
-    /// dropped -- so [`ingest_session_names`](Self::ingest_session_names) never
-    /// needs to follow chains, and a rename-back within the stale window
-    /// cancels out instead of looping.
+    /// This is optimistic: it assumes the rename will stick, so the UI updates
+    /// without waiting. The next authoritative listing is ground truth either
+    /// way -- it reads the socket directory, which reflects a rename within
+    /// milliseconds, so a failed rename self-corrects on the next poll.
     pub fn apply_rename(&mut self, old: &str, new: &str) {
         if let Some(path) = self.session_paths.remove(old) {
             self.session_paths.insert(new.to_string(), path);
         }
-        self.record_redirect(old, new);
         if self.active_sessions.remove(old) {
             self.active_sessions.insert(new.to_string());
         }
@@ -796,25 +760,6 @@ impl AppState {
             self.last_session = Some(new.to_string());
         }
         self.apply_search_filter();
-    }
-
-    /// Adds a rename redirect `old` -> `new` with path compression: existing
-    /// redirects pointing *to* `old` are rewritten to point to `new`, and
-    /// identity redirects are dropped. Keeps [`renamed`](Self::renamed)
-    /// single-hop, and makes a later opposite redirect *cancel* an earlier one
-    /// instead of forming a cycle -- which is why persisted tombstones must be
-    /// replayed through this in **oldest-first order**: an `A -> B` followed
-    /// by `B -> A` collapses to just `B -> A` (the newest direction wins), so
-    /// a live session that has reclaimed a former name is never mapped away
-    /// into a phantom.
-    pub fn record_redirect(&mut self, old: &str, new: &str) {
-        for target in self.renamed.values_mut() {
-            if target == old {
-                new.clone_into(target);
-            }
-        }
-        self.renamed.insert(old.to_string(), new.to_string());
-        self.renamed.retain(|k, v| k != v);
     }
 
     /// Computes a renderable UI view model from current state and terminal dimensions.
@@ -1277,66 +1222,6 @@ mod tests {
     }
 
     #[test]
-    fn ingest_maps_stale_old_names_and_drops_converged_redirects() {
-        let mut state = sessions_state(&[]);
-        state.apply_rename("alpha", "beta");
-        assert_eq!(state.renamed.get("alpha").map(String::as_str), Some("beta"));
-
-        // Stale update still carries the old name: seen as the new one.
-        let stale: HashSet<String> = ["alpha".to_string(), "other".to_string()].into();
-        let seen = state.ingest_session_names(&stale);
-        assert!(seen.contains("beta") && seen.contains("other") && !seen.contains("alpha"));
-
-        // Converged update carries the new name itself: redirect retired.
-        let fresh: HashSet<String> = ["beta".to_string()].into();
-        let seen = state.ingest_session_names(&fresh);
-        assert!(seen.contains("beta"));
-        assert!(state.renamed.is_empty());
-    }
-
-    #[test]
-    fn apply_rename_path_compresses_redirects() {
-        // Renamed twice within the stale window: redirects stay single-hop.
-        let mut state = sessions_state(&[]);
-        state.apply_rename("a", "b");
-        state.apply_rename("b", "c");
-        assert_eq!(state.renamed.get("a").map(String::as_str), Some("c"));
-        assert_eq!(state.renamed.get("b").map(String::as_str), Some("c"));
-
-        // Rename-back cancels out instead of looping.
-        let mut state = sessions_state(&[]);
-        state.apply_rename("a", "b");
-        state.apply_rename("b", "a");
-        let stale: HashSet<String> = ["a".to_string()].into();
-        let seen = state.ingest_session_names(&stale);
-        assert!(
-            seen.contains("a"),
-            "rename-back must resolve to the final name"
-        );
-    }
-
-    #[test]
-    fn record_redirect_replay_resolves_cycles_by_recency() {
-        // Persisted tombstones from a rename-and-back (A -> B, then B -> A)
-        // form a cycle when read as an unordered map. Replayed oldest-first
-        // through the compression, the newest direction wins.
-        let mut state = sessions_state(&[]);
-        state.record_redirect("av", "Projects:av");
-        state.record_redirect("Projects:av", "av");
-        assert_eq!(
-            state.renamed,
-            HashMap::from([("Projects:av".to_string(), "av".to_string())])
-        );
-
-        // A third rename forward flips it forward again.
-        state.record_redirect("av", "Projects:av");
-        assert_eq!(
-            state.renamed,
-            HashMap::from([("av".to_string(), "Projects:av".to_string())])
-        );
-    }
-
-    #[test]
     fn unchosen_cursor_resets_to_top_when_rows_reorder() {
         // The default cursor position was never chosen by the user, so
         // background churn that reorders the rows (here: the last-session
@@ -1450,32 +1335,6 @@ mod tests {
         assert_eq!(state.filtered_projects[0].name, "cur");
         assert_eq!(state.selected_project().unwrap().name, first);
         assert_ne!(state.selected_project().unwrap().name, "cur");
-    }
-
-    #[test]
-    fn renamed_session_never_shows_a_phantom_old_row() {
-        // After a rename, Zellij's peer cache keeps reporting the old name as
-        // a live session for a few seconds. Ingesting through the redirects
-        // means the app only ever lists the new name.
-        let mut state = sessions_state(&[("cur", ""), ("alpha", ""), ("beta", "")]);
-        state.current_session = Some("cur".to_string());
-        state.apply_rename("alpha", "omega");
-
-        // A stale snapshot still carries the old name.
-        let stale: HashSet<String> =
-            ["cur".to_string(), "alpha".to_string(), "beta".to_string()].into();
-        state.active_sessions = state.ingest_session_names(&stale);
-        state.apply_search_filter();
-
-        let names: Vec<&str> = state
-            .filtered_projects
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect();
-        assert!(!names.contains(&"alpha"), "phantom row listed: {names:?}");
-        assert!(names.contains(&"omega"));
-        assert!(names.contains(&"beta"));
-        assert!(names.contains(&"cur"));
     }
 
     #[test]

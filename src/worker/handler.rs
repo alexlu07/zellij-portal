@@ -190,31 +190,24 @@ impl ZessionizerWorker {
         let result = self.get_storage().and_then(|storage| {
             let sessions = storage.get_all_sessions()?;
             let last_session = storage.get_last_session()?;
-            let rename_tombstones = storage.get_fresh_rename_tombstones()?;
-            Ok((sessions, last_session, rename_tombstones))
+            Ok((sessions, last_session))
         });
 
-        Self::handle_db_result(
-            "load sessions",
-            result,
-            |(records, last_session, rename_tombstones)| {
-                let sessions: Vec<(String, String)> = records
-                    .into_iter()
-                    .map(|r| (r.name, r.project_path))
-                    .collect();
-                tracing::debug!(
-                    session_count = sessions.len(),
-                    last_session = ?last_session,
-                    tombstone_count = rename_tombstones.len(),
-                    "sessions loaded from storage"
-                );
-                WorkerResponse::SessionsLoaded {
-                    sessions,
-                    last_session,
-                    rename_tombstones,
-                }
-            },
-        )
+        Self::handle_db_result("load sessions", result, |(records, last_session)| {
+            let sessions: Vec<(String, String)> = records
+                .into_iter()
+                .map(|r| (r.name, r.project_path))
+                .collect();
+            tracing::debug!(
+                session_count = sessions.len(),
+                last_session = ?last_session,
+                "sessions loaded from storage"
+            );
+            WorkerResponse::SessionsLoaded {
+                sessions,
+                last_session,
+            }
+        })
     }
 
     /// Handles the `RecordSession` message (upsert a session->path record).
@@ -243,20 +236,6 @@ impl ZessionizerWorker {
         )
     }
 
-    /// Handles the `RecordRenameTombstone` message (a session was renamed from
-    /// `old` to `new`).
-    fn handle_record_rename_tombstone(&mut self, old: &str, new: &str) -> WorkerResponse {
-        Self::handle_db_result(
-            "record rename tombstone",
-            self.get_storage()
-                .and_then(|storage| storage.record_rename_tombstone(old, new)),
-            |()| {
-                tracing::debug!(old = %old, new = %new, "rename tombstone recorded");
-                WorkerResponse::SessionsSynced { count: 1 }
-            },
-        )
-    }
-
     /// Attaches the parent trace context from a message to the current thread.
     ///
     /// This function reconstructs the OpenTelemetry context from the serialized
@@ -276,8 +255,7 @@ impl ZessionizerWorker {
             | WorkerMessage::RemoveSessions { trace_context, .. }
             | WorkerMessage::LoadSessions { trace_context, .. }
             | WorkerMessage::RecordSession { trace_context, .. }
-            | WorkerMessage::SetLastSession { trace_context, .. }
-            | WorkerMessage::RecordRenameTombstone { trace_context, .. } => trace_context,
+            | WorkerMessage::SetLastSession { trace_context, .. } => trace_context,
         }
         .as_ref()?;
 
@@ -328,10 +306,6 @@ impl ZessionizerWorker {
             } => self.handle_record_session(&name, &project_path),
 
             WorkerMessage::SetLastSession { name, .. } => self.handle_set_last_session(&name),
-
-            WorkerMessage::RecordRenameTombstone { old, new, .. } => {
-                self.handle_record_rename_tombstone(&old, &new)
-            }
         }
     }
 }
@@ -366,14 +340,12 @@ pub fn read_snapshot() -> Result<(WorkerResponse, WorkerResponse)> {
         .map(|r| (r.name, r.project_path))
         .collect();
     let last_session = storage.get_last_session()?;
-    let rename_tombstones = storage.get_fresh_rename_tombstones()?;
 
     Ok((
         WorkerResponse::ProjectsLoaded { projects },
         WorkerResponse::SessionsLoaded {
             sessions,
             last_session,
-            rename_tombstones,
         },
     ))
 }

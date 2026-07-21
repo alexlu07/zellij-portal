@@ -787,11 +787,10 @@ fn reselecting_backed_directory_prompts_and_creates_duplicate() {
 /// Reported break sequence: a pathless session (`main`) plus both twins, then
 /// killing one twin and immediately re-adding it. The kill de-escalates the
 /// survivor (`robocup-mj:austinvilla-system` -> `austinvilla-system`) and the
-/// re-add escalates it right back -- recording rename tombstones in BOTH
-/// directions within the freshness TTL. A fresh plugin instance opening in
-/// the re-added twin loads that pair; it must resolve it by recency (a
-/// cycle-blind load maps the LIVE qualified session to a phantom bare row).
-/// Also pins the default cursor position after all that churn.
+/// re-add escalates it right back, so the same session is renamed in both
+/// directions in quick succession. A fresh plugin instance opening in the
+/// re-added twin must see only live names -- no phantom row for either
+/// direction of the churn. Also pins the default cursor position afterwards.
 #[test]
 #[ignore = "e2e: requires tmux + zellij; run via make e2e"]
 fn kill_and_readd_twin_converges_without_phantom_rows() {
@@ -843,11 +842,10 @@ fn kill_and_readd_twin_converges_without_phantom_rows() {
     w.key("w1", "Enter");
     w.wait_attached("w1", "AMRL:austinvilla-system");
 
-    // Fresh plugin instance in the re-added twin: both rename directions are
-    // on disk as fresh tombstones (av -> robocup-mj:av from the escalation,
-    // robocup-mj:av -> av from the de-escalation). Loading them must not
-    // hide the live bare survivor behind a phantom qualified row; the
-    // instance then escalates the survivor back around the re-added twin.
+    // Fresh plugin instance in the re-added twin: it reads live names from
+    // the socket directory, so neither direction of the recent rename churn
+    // can surface as a phantom row; it then escalates the survivor back
+    // around the re-added twin.
     w.open_plugin("w1");
     w.wait_sessions("w1", "survivor re-escalated after re-add", |names| {
         names

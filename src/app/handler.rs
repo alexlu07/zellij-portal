@@ -37,16 +37,6 @@ pub enum Event {
         active_sessions: HashSet<String>,
         /// Name of the current session.
         current_session: Option<String>,
-        /// Whether `active_sessions` is a complete snapshot.
-        ///
-        /// Zellij's subscription-emitted `SessionUpdate`s can be transiently
-        /// *partial* -- carrying only the current session until the host's
-        /// peer cache warms up. Acting on a partial list is destructive: the
-        /// dedup rename would see no basename twin and rename the current
-        /// session to the bare basename, corrupting the records. Only
-        /// `get_session_list()` results (permission grant + timer poll) are
-        /// authoritative; non-authoritative updates merge without removing.
-        authoritative: bool,
     },
 
     /// Reports the outcome of an eager CLI rename (`zellij --session <old>
@@ -125,67 +115,38 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
         Event::SessionUpdate {
             active_sessions,
             current_session,
-            authoritative,
         } => {
-            // Map the incoming names through fresh rename redirects: Zellij's
-            // peer cache keeps reporting a just-renamed session under its old
-            // name for a few seconds, and acting on that half-renamed view
-            // would render phantom rows and churn the name reconciler.
-            let incoming = state.ingest_session_names(active_sessions);
-            let current_session = current_session
-                .as_ref()
-                .map(|c| state.renamed.get(c).unwrap_or(c).clone());
-
-            let added_count = incoming.difference(&state.active_sessions).count();
-            // Only an authoritative snapshot may *remove* sessions: a partial
-            // subscription update (see the `authoritative` doc) would otherwise
-            // gut `active_sessions`, and the name reconciler -- whose
-            // uniqueness suffix and collision check both read the active
-            // set -- would de-escalate a session's name over a twin it can no
-            // longer see.
-            let removed_count = if *authoritative {
-                state.active_sessions.difference(&incoming).count()
-            } else {
-                0
-            };
-            let current_changed = state.current_session != current_session;
+            // Every update is a complete snapshot read from the socket
+            // directory (see `Action::ListSessions`), so it can be adopted
+            // wholesale -- no merging, no redirects, no staleness to mask.
+            let added_count = active_sessions.difference(&state.active_sessions).count();
+            let removed_count = state.active_sessions.difference(active_sessions).count();
+            let current_changed = state.current_session != *current_session;
 
             tracing::debug!(
-                total_sessions = incoming.len(),
+                total_sessions = active_sessions.len(),
                 sessions_added = added_count,
                 sessions_removed = removed_count,
                 current_session = ?current_session,
                 current_changed = current_changed,
-                authoritative = authoritative,
                 "session list updated"
             );
 
             let changed = added_count > 0 || removed_count > 0 || current_changed;
             if changed {
-                if *authoritative {
-                    state.active_sessions = incoming;
-                } else {
-                    state.active_sessions.extend(incoming);
-                }
-                state.current_session = current_session;
-                // Deliberately do NOT prune `session_paths` here (even on
-                // authoritative updates): stale entries for dead sessions are
-                // inert (rows are built from `active_sessions` only) and are
-                // cleaned on explicit kill.
+                state.active_sessions.clone_from(active_sessions);
+                state.current_session.clone_from(current_session);
+                // Deliberately do NOT prune `session_paths` here: stale entries
+                // for dead sessions are inert (rows are built from
+                // `active_sessions` only) and are cleaned on explicit kill.
                 state.apply_search_filter();
             }
 
             // Keep managed names minimal (escalate around new collisions,
-            // shrink when one disappears). Only a complete snapshot is a safe
-            // basis: a partial view would de-escalate over unseen twins.
-            // Refused manual (gr) renames awaiting retry ride the same tick.
-            let actions = if *authoritative {
-                let mut actions = reconcile_actions(state);
-                actions.extend(retry_manual_renames(state));
-                actions
-            } else {
-                vec![]
-            };
+            // shrink when one disappears). Refused manual (gr) renames awaiting
+            // retry ride the same tick.
+            let mut actions = reconcile_actions(state);
+            actions.extend(retry_manual_renames(state));
             let renamed = !actions.is_empty();
             Ok((changed || renamed, actions))
         }
@@ -197,9 +158,8 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
         } => match outcome {
             RenameOutcome::Applied => {
                 // The in-memory state was updated when the rename was issued;
-                // now that it stuck, persist the re-keyed records and the
-                // redirect tombstone (so a fresh instance opening within the
-                // stale window also maps the old name to the new one).
+                // now that it stuck, persist the re-keyed session->path
+                // records onto the new name.
                 state.rename_failures.remove(&(old.clone(), new.clone()));
                 Ok((false, persist_rename_actions(state, old, new)))
             }
@@ -524,17 +484,12 @@ fn issue_rename(state: &mut AppState, op: &RenameOp, auto: bool) -> Vec<Action> 
     }
 }
 
-/// The worker messages that persist a completed rename: the old->new redirect
-/// tombstone (a fresh instance opening while Zellij's peer cache is still
-/// stale needs it) and the re-keyed session->path record.
+/// The worker messages that persist a completed rename: drop the record keyed
+/// by the old name and re-key the session->path record to the new one.
 fn persist_rename_actions(state: &AppState, old: &str, new: &str) -> Vec<Action> {
-    let mut actions = vec![
-        Action::PostToWorker(WorkerMessage::record_rename_tombstone(
-            old.to_string(),
-            new.to_string(),
-        )),
-        Action::PostToWorker(WorkerMessage::remove_sessions(vec![old.to_string()])),
-    ];
+    let mut actions = vec![Action::PostToWorker(WorkerMessage::remove_sessions(vec![
+        old.to_string(),
+    ]))];
     // `apply_rename` already re-keyed the in-memory record to the new name.
     if let Some(path) = state.session_paths.get(new) {
         actions.push(Action::PostToWorker(WorkerMessage::record_session(
@@ -892,43 +847,14 @@ fn handle_worker_response(
         WorkerResponse::SessionsLoaded {
             sessions,
             last_session,
-            rename_tombstones,
         } => {
-            let first_load = !state.sessions_loaded;
             state.sessions_loaded = true;
             state.last_session.clone_from(last_session);
-            // Fresh redirect tombstones: a previous instance renamed these,
-            // and Zellij's peer cache may still report the old names as live
-            // sessions; incoming updates map them to the new names. They
-            // arrive oldest-first and are replayed with path compression, so
-            // a rename-and-back pair collapses to the newest direction
-            // instead of forming a cycle (which would hide the live session
-            // behind a phantom old name). Replayed only on the instance's
-            // FIRST sessions load: the worker's async response repeats the
-            // snapshot read, and replaying stale tombstones over redirects
-            // created live since then could flip one backwards.
-            if first_load {
-                for (old, new) in rename_tombstones {
-                    state.record_redirect(old, new);
-                }
-            }
             // Adopt every recorded path; rows are only ever built from
             // `active_sessions`, so stale records for dead sessions are
             // harmless (they're cleaned on explicit kill).
             for (name, path) in sessions {
                 state.session_paths.insert(name.clone(), path.clone());
-            }
-            // The active set (and current/last markers) may have been
-            // ingested before the redirects arrived; re-map them so no stale
-            // old name lingers.
-            let names = state.active_sessions.clone();
-            state.active_sessions = state.ingest_session_names(&names);
-            for marker in [&mut state.current_session, &mut state.last_session] {
-                if let Some(name) = marker.as_ref() {
-                    if let Some(new) = state.renamed.get(name) {
-                        *marker = Some(new.clone());
-                    }
-                }
             }
             state.apply_search_filter();
             Ok((true, vec![]))
@@ -1214,11 +1140,10 @@ mod tests {
 
     #[test]
     fn selecting_directory_after_rename_still_detects_the_backing_session() {
-        // Phantom window right after a rename: Zellij still reports the old
-        // name. The redirect keeps the active set (and the re-keyed path
-        // record) on the new name, so Enter on the directory still sees it
-        // as backed and opens the duplicate prompt -- with a default that
-        // doesn't collide with the live name.
+        // A rename re-keys the session->path record, so the directory stays
+        // backed by its (now differently named) session: Enter opens the
+        // duplicate prompt with a default that doesn't collide with the live
+        // name, rather than silently creating a second session for the path.
         let path = "~/Projects/robocup-mj/austinvilla-system";
         let mut state = picker_state_with_project(path);
         state
@@ -1229,19 +1154,25 @@ mod tests {
             .insert("austinvilla-system".to_string(), path.to_string());
         state.apply_rename("austinvilla-system", "robocup-mj:austinvilla-system");
 
-        // A stale update still carrying the old name changes nothing.
-        let mut stale = HashSet::new();
-        stale.insert("austinvilla-system".to_string());
+        // The authoritative listing reports the new name (the socket dir
+        // reflects a rename within milliseconds -- there is no stale window).
+        // With no twin at another path, the reconciler is then free to
+        // de-escalate the managed name back to the bare basename on this same
+        // tick; either way the path record follows the session.
+        let mut live = HashSet::new();
+        live.insert("robocup-mj:austinvilla-system".to_string());
         handle_event(
             &mut state,
             &Event::SessionUpdate {
-                active_sessions: stale,
+                active_sessions: live,
                 current_session: None,
-                authoritative: false,
             },
         )
         .unwrap();
-        assert!(!state.active_sessions.contains("austinvilla-system"));
+        assert!(
+            state.session_paths.values().any(|p| p == path),
+            "the path lost its backing session record"
+        );
 
         let (_, actions) = do_select(&mut state).unwrap();
         assert!(actions.is_empty(), "expected the prompt, got {actions:?}");
@@ -1566,7 +1497,6 @@ mod tests {
         let event = Event::SessionUpdate {
             active_sessions: HashSet::new(),
             current_session: None,
-            authoritative: false,
         };
         let (_, actions) = handle_event(&mut state, &event).unwrap();
 
@@ -1592,7 +1522,6 @@ mod tests {
             &Event::WorkerResponse(WorkerResponse::SessionsLoaded {
                 sessions: vec![("av".to_string(), "~/a/robocup/av".to_string())],
                 last_session: Some("av".to_string()),
-                rename_tombstones: vec![],
             }),
         )
         .unwrap();
@@ -1609,7 +1538,6 @@ mod tests {
             &Event::SessionUpdate {
                 active_sessions: just_main,
                 current_session: Some("main".to_string()),
-                authoritative: false,
             },
         )
         .unwrap();
@@ -1629,7 +1557,6 @@ mod tests {
             &Event::SessionUpdate {
                 active_sessions: full,
                 current_session: Some("main".to_string()),
-                authoritative: true,
             },
         )
         .unwrap();
@@ -1637,79 +1564,6 @@ mod tests {
             state.session_paths.get("av").map(String::as_str),
             Some("~/a/robocup/av")
         );
-    }
-
-    #[test]
-    fn partial_update_never_removes_sessions_or_triggers_bare_rename() {
-        // Regression (the AMRL/robocup revert): a partial subscription update
-        // carrying only the current session must not gut `active_sessions` --
-        // otherwise the reconciler would lose sight of the basename twin,
-        // compute the bare basename as minimal, and de-escalate the current
-        // session's name backwards over the unseen twin.
-        let mut state = empty_state();
-        for (name, path) in [
-            (
-                "robocup-mj:austinvilla-system",
-                "~/P/robocup-mj/austinvilla-system",
-            ),
-            ("AMRL:austinvilla-system", "~/P/AMRL/austinvilla-system"),
-        ] {
-            state.active_sessions.insert(name.to_string());
-            state
-                .session_paths
-                .insert(name.to_string(), path.to_string());
-        }
-        state.current_session = Some("AMRL:austinvilla-system".to_string());
-        state.apply_search_filter();
-        // Fully-informed state is already minimal: nothing to rename.
-        assert!(state.reconcile_names().is_empty());
-
-        // Partial update: only the current session (cold peer cache).
-        let mut only_current = HashSet::new();
-        only_current.insert("AMRL:austinvilla-system".to_string());
-        let (_, actions) = handle_event(
-            &mut state,
-            &Event::SessionUpdate {
-                active_sessions: only_current,
-                current_session: Some("AMRL:austinvilla-system".to_string()),
-                authoritative: false,
-            },
-        )
-        .unwrap();
-
-        // The twin is still known and no rename was issued off the partial view.
-        assert!(state
-            .active_sessions
-            .contains("robocup-mj:austinvilla-system"));
-        assert!(
-            actions.is_empty(),
-            "partial update must not trigger renames: {actions:?}"
-        );
-
-        // An authoritative snapshot removes the dead twin -- and now the
-        // eager de-escalation legitimately shrinks the survivor's name.
-        let mut full = HashSet::new();
-        full.insert("AMRL:austinvilla-system".to_string());
-        let (_, actions) = handle_event(
-            &mut state,
-            &Event::SessionUpdate {
-                active_sessions: full,
-                current_session: Some("AMRL:austinvilla-system".to_string()),
-                authoritative: true,
-            },
-        )
-        .unwrap();
-        assert!(!state
-            .active_sessions
-            .contains("robocup-mj:austinvilla-system"));
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::RenameCurrentSession { name } if name == "austinvilla-system"
-            )),
-            "expected eager de-escalation of the survivor, got {actions:?}"
-        );
-        assert_eq!(state.current_session.as_deref(), Some("austinvilla-system"));
     }
 
     #[test]
@@ -1779,7 +1633,7 @@ mod tests {
         assert!(state.active_sessions.contains("fancy"));
         assert!(!state.active_sessions.contains("other"));
 
-        // Success report persists the redirect tombstone.
+        // Success report re-keys the persisted records onto the new name.
         let (_, actions) = handle_event(
             &mut state,
             &Event::RenameCompleted {
@@ -1792,8 +1646,8 @@ mod tests {
         .unwrap();
         assert!(actions.iter().any(|a| matches!(
             a,
-            Action::PostToWorker(WorkerMessage::RecordRenameTombstone { old, new, .. })
-                if old == "other" && new == "fancy"
+            Action::PostToWorker(WorkerMessage::RemoveSessions { names, .. })
+                if names == &vec!["other".to_string()]
         )));
     }
 
@@ -1893,7 +1747,6 @@ mod tests {
             &Event::SessionUpdate {
                 active_sessions: HashSet::from(["cur".to_string(), "other".to_string()]),
                 current_session: Some("cur".to_string()),
-                authoritative: true,
             },
         )
         .unwrap();
@@ -1919,121 +1772,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.rename_attempts("other", "fancy"), 0);
-    }
-
-    #[test]
-    fn cycled_tombstones_never_hide_a_live_session() {
-        // The kill-and-readd sequence: an escalation (av -> robocup-mj:av)
-        // followed by the kill's de-escalation (robocup-mj:av -> av) leaves
-        // fresh tombstones in BOTH directions. A fresh instance loading them
-        // (oldest-first) must keep the live bare survivor visible. Resolving
-        // the cycle the wrong way maps it to a phantom qualified row -- and
-        // the reconciler then tries to de-escalate the current twin onto the
-        // live session it can no longer see.
-        let mut state = empty_state();
-        handle_event(
-            &mut state,
-            &Event::WorkerResponse(WorkerResponse::SessionsLoaded {
-                sessions: vec![
-                    (
-                        "austinvilla-system".to_string(),
-                        "~/P/robocup-mj/austinvilla-system".to_string(),
-                    ),
-                    (
-                        "AMRL:austinvilla-system".to_string(),
-                        "~/P/AMRL/austinvilla-system".to_string(),
-                    ),
-                ],
-                last_session: Some("main".to_string()),
-                rename_tombstones: vec![
-                    (
-                        "austinvilla-system".to_string(),
-                        "robocup-mj:austinvilla-system".to_string(),
-                    ),
-                    (
-                        "robocup-mj:austinvilla-system".to_string(),
-                        "austinvilla-system".to_string(),
-                    ),
-                ],
-            }),
-        )
-        .unwrap();
-
-        let (_, actions) = handle_event(
-            &mut state,
-            &Event::SessionUpdate {
-                active_sessions: HashSet::from([
-                    "main".to_string(),
-                    "austinvilla-system".to_string(),
-                    "AMRL:austinvilla-system".to_string(),
-                ]),
-                current_session: Some("AMRL:austinvilla-system".to_string()),
-                authoritative: true,
-            },
-        )
-        .unwrap();
-
-        // The live bare survivor was seen under its real name, so convergence
-        // escalates IT (a CLI rename, already applied optimistically by the
-        // time handle_event returns). Resolving the cycle the wrong way
-        // instead hides the survivor and de-escalates the *current* session
-        // onto it -- a native rename Zellij would not validate.
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::RenameSessionCli { old, new, .. }
-                    if old == "austinvilla-system" && new == "robocup-mj:austinvilla-system"
-            )),
-            "expected escalation of the bare survivor, got {actions:?}"
-        );
-        assert!(
-            !actions
-                .iter()
-                .any(|a| matches!(a, Action::RenameCurrentSession { .. })),
-            "current session must not be renamed onto the live survivor: {actions:?}"
-        );
-        // The optimistic escalation re-keyed the survivor's path record.
-        assert_eq!(
-            state
-                .session_paths
-                .get("robocup-mj:austinvilla-system")
-                .map(String::as_str),
-            Some("~/P/robocup-mj/austinvilla-system")
-        );
-    }
-
-    #[test]
-    fn tombstones_replay_only_on_first_sessions_load() {
-        // The worker's async SessionsLoaded repeats the startup snapshot
-        // read; replaying its (by then stale) tombstones over redirects
-        // created live since would flip one backwards.
-        let mut state = empty_state();
-        let loaded = |tombs: Vec<(String, String)>| {
-            Event::WorkerResponse(WorkerResponse::SessionsLoaded {
-                sessions: vec![],
-                last_session: None,
-                rename_tombstones: tombs,
-            })
-        };
-
-        handle_event(
-            &mut state,
-            &loaded(vec![("a".to_string(), "b".to_string())]),
-        )
-        .unwrap();
-        assert_eq!(state.renamed.get("a").map(String::as_str), Some("b"));
-
-        // A live rename supersedes the tombstone (path compression)...
-        state.apply_rename("b", "c");
-        assert_eq!(state.renamed.get("a").map(String::as_str), Some("c"));
-
-        // ...and the repeated load must not resurrect the stale direction.
-        handle_event(
-            &mut state,
-            &loaded(vec![("a".to_string(), "b".to_string())]),
-        )
-        .unwrap();
-        assert_eq!(state.renamed.get("a").map(String::as_str), Some("c"));
     }
 
     #[test]
@@ -2123,15 +1861,15 @@ mod tests {
             handle_event(&mut state, &Event::Key(KeyPress::key(KeyCode::Enter))).unwrap();
 
         // Typed `/` normalizes to `:`; native rename + immediate persistence
-        // (tombstone, dropped old record, re-keyed path record).
+        // (dropped old record, re-keyed path record).
         assert!(actions.iter().any(|a| matches!(
             a,
             Action::RenameCurrentSession { name } if name == "My:Thing"
         )));
         assert!(actions.iter().any(|a| matches!(
             a,
-            Action::PostToWorker(WorkerMessage::RecordRenameTombstone { old, new, .. })
-                if old == "cur" && new == "My:Thing"
+            Action::PostToWorker(WorkerMessage::RemoveSessions { names, .. })
+                if names == &vec!["cur".to_string()]
         )));
         assert!(actions.iter().any(|a| matches!(
             a,

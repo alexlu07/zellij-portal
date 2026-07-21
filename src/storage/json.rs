@@ -39,32 +39,7 @@ struct StorageData {
     /// first on the Sessions screen so the common "toggle back" is one keystroke.
     #[serde(default)]
     last_session: Option<String>,
-
-    /// Recently renamed sessions: old name -> (new name, unix timestamp of
-    /// the rename, in **milliseconds**). Zellij's peer-session cache keeps
-    /// reporting a renamed session under its old name as a live peer for a
-    /// few seconds; fresh tombstones let a plugin instance map the stale old
-    /// name to the new one. Entries expire after [`TOMBSTONE_TTL_MS`].
-    ///
-    /// The timestamps also order the tombstones for replay: a rename-and-back
-    /// pair (`A -> B`, then `B -> A`) is a *cycle* when read as an unordered
-    /// map, and resolving it the wrong way maps a live session to a phantom
-    /// old name. Replayed oldest-first with path compression, the newest
-    /// direction wins (see `AppState::record_redirect`).
-    ///
-    /// (Named `rename_redirects` on disk; the pre-eager-rename
-    /// `rename_tombstones` field had a different shape and is ignored.
-    /// Entries written by older builds carry second-resolution timestamps,
-    /// which read as 1970 in milliseconds and are simply pruned as expired.)
-    #[serde(default)]
-    rename_redirects: HashMap<String, (String, i64)>,
 }
-
-/// How long a rename tombstone stays fresh (milliseconds). Comfortably longer
-/// than the few seconds Zellij's peer cache lags a rename, and short enough
-/// that a user genuinely recreating a session under the old name isn't
-/// haunted by it.
-const TOMBSTONE_TTL_MS: i64 = 30_000;
 
 impl Default for StorageData {
     fn default() -> Self {
@@ -73,7 +48,6 @@ impl Default for StorageData {
             projects: HashMap::new(),
             sessions: Vec::new(),
             last_session: None,
-            rename_redirects: HashMap::new(),
         }
     }
 }
@@ -409,83 +383,5 @@ impl Storage for JsonStorage {
 
     fn get_last_session(&self) -> Result<Option<String>> {
         Ok(self.data.last_session.clone())
-    }
-
-    fn record_rename_tombstone(&mut self, old: &str, new: &str) -> Result<()> {
-        let _span =
-            tracing::debug_span!("json_record_rename_tombstone", old = %old, new = %new).entered();
-
-        let now = chrono::Utc::now().timestamp_millis();
-        // Expired tombstones are pruned opportunistically on every write.
-        self.data
-            .rename_redirects
-            .retain(|_, (_, ts)| now - *ts <= TOMBSTONE_TTL_MS);
-        self.data
-            .rename_redirects
-            .insert(old.to_string(), (new.to_string(), now));
-        self.dirty = true;
-        self.save_to_file()?;
-        Ok(())
-    }
-
-    fn get_fresh_rename_tombstones(&self) -> Result<Vec<(String, String)>> {
-        let now = chrono::Utc::now().timestamp_millis();
-        // Oldest-first: the order is load-bearing (tombstones are replayed
-        // with path compression, so the newest direction of a
-        // rename-and-back pair wins; see `AppState::record_redirect`).
-        let mut fresh: Vec<(&String, &(String, i64))> = self
-            .data
-            .rename_redirects
-            .iter()
-            .filter(|(_, (_, ts))| now - *ts <= TOMBSTONE_TTL_MS)
-            .collect();
-        fresh.sort_by_key(|&(_, &(_, ts))| ts);
-        Ok(fresh
-            .into_iter()
-            .map(|(old, (new, _))| (old.clone(), new.clone()))
-            .collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::Storage;
-
-    #[test]
-    fn tombstones_return_oldest_first() {
-        // The replay order is load-bearing: a rename-and-back pair must come
-        // back oldest-first so the compression resolves the cycle toward the
-        // newest direction.
-        let path =
-            std::env::temp_dir().join(format!("zess-tombstone-order-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let mut storage = JsonStorage::new(path.clone()).unwrap();
-
-        storage.record_rename_tombstone("a", "b").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        storage.record_rename_tombstone("b", "a").unwrap();
-
-        assert_eq!(
-            storage.get_fresh_rename_tombstones().unwrap(),
-            vec![
-                ("a".to_string(), "b".to_string()),
-                ("b".to_string(), "a".to_string()),
-            ]
-        );
-        drop(storage);
-        let _ = std::fs::remove_file(&path);
-    }
-}
-
-impl Drop for JsonStorage {
-    /// Ensures data is saved on drop, even if the user forgot to call save explicitly.
-    fn drop(&mut self) {
-        if self.dirty {
-            tracing::debug!("saving dirty data on drop");
-            if let Err(e) = self.save_to_file() {
-                tracing::error!(error = %e, "failed to save on drop");
-            }
-        }
     }
 }

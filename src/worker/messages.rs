@@ -99,7 +99,6 @@ worker_message_builders! {
     load_sessions(LoadSessions {}),
     record_session(RecordSession { name: String, project_path: String }),
     set_last_session(SetLastSession { name: String }),
-    record_rename_tombstone(RecordRenameTombstone { old: String, new: String }),
 }
 
 /// Messages sent from the main thread to the worker thread.
@@ -180,21 +179,6 @@ pub enum WorkerMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         trace_context: Option<TraceContext>,
     },
-
-    /// Record that a session was just renamed from `old` to `new`, so a fresh
-    /// plugin instance opening while Zellij's peer cache still reports the old
-    /// name (it lags a rename by a few seconds) can map it to the new one.
-    RecordRenameTombstone {
-        /// The session name that was renamed away.
-        old: String,
-
-        /// The name it was renamed to.
-        new: String,
-
-        /// Trace context for linking spans across threads.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        trace_context: Option<TraceContext>,
-    },
 }
 
 /// Responses sent from the worker thread back to the main thread.
@@ -237,10 +221,6 @@ pub enum WorkerResponse {
 
         /// The most recently switched-away-from session name, if any.
         last_session: Option<String>,
-
-        /// Fresh rename redirects as `(old_name, new_name)` pairs: Zellij's
-        /// peer cache may still report these sessions under their old names.
-        rename_tombstones: Vec<(String, String)>,
     },
 
     /// An error occurred during the worker operation.
