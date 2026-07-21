@@ -31,12 +31,19 @@ use crate::ui::theme::Theme;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use std::collections::{HashMap, HashSet};
 
-/// How many times a CLI rename may fail before its `(old, new)` pair is
-/// parked and a hint is shown (see [`AppState::rename_failures`]).
-///
-/// The first failure triggers the peer-cache flush; the remaining attempts
-/// (one per ~1s poll tick) give it ample time to land.
-pub const MAX_RENAME_ATTEMPTS: u32 = 5;
+/// How far a refused CLI rename has progressed through its (single) recovery
+/// step. See [`AppState::rename_refusals`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameRefusal {
+    /// Refused while nothing live held the target name, so the refusal came
+    /// from a ghost entry in the target server's cache. The cache has been
+    /// flushed and the rename will be re-issued on the next tick.
+    Flushed,
+
+    /// Refused *again* after the flush -- neither a ghost nor a live-name
+    /// collision. Parked so the reconciler stops re-issuing it forever.
+    Parked,
+}
 
 /// Central application state container.
 ///
@@ -113,29 +120,35 @@ pub struct AppState {
     /// back" is then a single `Enter`).
     pub last_session: Option<String>,
 
-    /// Failed-attempt counts for refused CLI renames, keyed by `(old, new)`.
+    /// Recovery state for refused CLI renames, keyed by `(old, new)`.
     ///
     /// Zellij's rename validator checks the target server's in-memory
     /// `peer_sessions_cache`, which leaks a *ghost* entry for every name the
     /// session itself has carried (the old self-entry is never removed on
     /// rename), so renaming a session back to a former name is refused with
     /// "A session by this name already exists". The cache is only rebuilt
-    /// when a plugin **inside that session** calls `get_session_list()` --
-    /// so on the first refusal we flush it remotely by pipe-launching the
-    /// builtin session-manager there (`Action::FlushSessionCache`) and simply
-    /// let the reconciler re-issue the rename on subsequent polls; it lands
-    /// within a tick or two. The count caps runaway retries when the failure
-    /// has a different cause (e.g. `zellij` missing from the server's PATH):
-    /// at [`MAX_RENAME_ATTEMPTS`] the pair is parked and a hint is shown.
+    /// when a plugin **inside that session** calls `get_session_list()`, so
+    /// we flush it remotely by pipe-launching the builtin session-manager
+    /// there ([`Action::FlushSessionCache`](crate::Action::FlushSessionCache)).
+    ///
+    /// There is no retry ladder because measurement showed none is needed
+    /// (zellij 0.44.3): a ghost refusal **never** clears on its own -- 15
+    /// attempts over 6s were all refused while `zellij list-sessions` proved
+    /// nothing held the name -- and a single flush clears it completely, with
+    /// the very next attempt succeeding. So one flush and one retry is the
+    /// entire recovery, and a second refusal means the cause is something
+    /// else entirely (e.g. `zellij` missing from the server's PATH), which
+    /// retrying cannot fix either.
+    ///
     /// In-memory only; cleared when the rename eventually succeeds.
-    pub rename_failures: HashMap<(String, String), u32>,
+    pub rename_refusals: HashMap<(String, String), RenameRefusal>,
 
     /// User-initiated (`gr`) CLI renames awaiting a retry after a refusal.
     ///
     /// Reconciler renames are regenerated from state every authoritative
     /// snapshot, but a `gr` rename to a custom name exists nowhere else --
     /// refused ones are queued here and re-issued on the next authoritative
-    /// snapshot (after the [`rename_failures`](Self::rename_failures) flush),
+    /// snapshot (after the [`rename_refusals`](Self::rename_refusals) flush),
     /// if still valid.
     pub pending_manual_renames: Vec<RenameOp>,
 
@@ -242,7 +255,7 @@ impl AppState {
             session_paths: HashMap::new(),
             current_session: None,
             last_session: None,
-            rename_failures: HashMap::new(),
+            rename_refusals: HashMap::new(),
             pending_manual_renames: vec![],
             prompt: None,
             attach_session: None,
@@ -392,13 +405,13 @@ impl AppState {
             .collect()
     }
 
-    /// How many times the CLI rename `old` -> `new` has failed so far.
+    /// Whether the CLI rename `old` -> `new` has been parked (refused again
+    /// after its peer-cache flush, so re-issuing it is pointless).
     #[must_use]
-    pub fn rename_attempts(&self, old: &str, new: &str) -> u32 {
-        self.rename_failures
+    pub fn is_rename_parked(&self, old: &str, new: &str) -> bool {
+        self.rename_refusals
             .get(&(old.to_string(), new.to_string()))
-            .copied()
-            .unwrap_or(0)
+            .is_some_and(|r| *r == RenameRefusal::Parked)
     }
 
     /// Computes the eager renames needed to make every managed session name
@@ -425,11 +438,11 @@ impl AppState {
                     return None;
                 }
                 let is_current = self.current_session.as_deref() == Some(name);
-                // Refused CLI renames are retried each snapshot (the first
-                // refusal triggered a peer-cache flush in the target session,
-                // see `rename_failures`) until the attempt cap parks them.
-                // The native path (current session) is never parked.
-                if !is_current && self.rename_attempts(name, &target) >= MAX_RENAME_ATTEMPTS {
+                // A refused CLI rename gets exactly one peer-cache flush and
+                // one retry (see `rename_refusals`); if it was refused after
+                // that it is parked and must not be re-issued every tick. The
+                // native path (current session) is never parked.
+                if !is_current && self.is_rename_parked(name, &target) {
                     return None;
                 }
                 Some(RenameOp {

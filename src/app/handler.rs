@@ -15,7 +15,7 @@
 
 use crate::app::editor::{Dir, EditorOutcome, KeyPress, ListCmd};
 use crate::app::modes::Screen;
-use crate::app::state::{PromptKind, RenameOp, RenameTarget, MAX_RENAME_ATTEMPTS};
+use crate::app::state::{PromptKind, RenameOp, RenameRefusal, RenameTarget};
 use crate::app::{Action, AppState};
 use crate::domain::error::Result;
 use crate::domain::{managed_target, to_real_session_name};
@@ -160,7 +160,7 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
                 // The in-memory state was updated when the rename was issued;
                 // now that it stuck, persist the re-keyed session->path
                 // records onto the new name.
-                state.rename_failures.remove(&(old.clone(), new.clone()));
+                state.rename_refusals.remove(&(old.clone(), new.clone()));
                 Ok((false, persist_rename_actions(state, old, new)))
             }
             RenameOutcome::SourceGone => {
@@ -175,39 +175,49 @@ pub fn handle_event(state: &mut AppState, event: &Event) -> Result<(bool, Vec<Ac
                 Ok((false, vec![]))
             }
             RenameOutcome::Refused => {
-                // Zellij refused -- almost always its ghost-name cache leak
-                // (see `AppState::rename_failures`). Revert the optimistic
-                // state, flush the target server's cache on the first
-                // refusal, and let the retry machinery re-issue the rename
-                // on subsequent polls: reconciler renames regenerate on
-                // their own, manual (gr) ones through the pending queue.
-                // The attempt cap parks pairs that keep failing for some
-                // other reason.
+                // Revert the optimistic state and treat the refusal as the
+                // ghost-cache leak: flush once, retry once.
+                //
+                // Zellij reports a ghost and a real name collision
+                // identically, and we cannot tell them apart here -- the
+                // optimistic apply already put `new` in the active set and the
+                // revert takes it back out, so our own view says nothing
+                // either way. That's fine: a real collision can only happen
+                // when a session claimed the name since our last snapshot, and
+                // the next listing makes the reconciler stop generating this
+                // op at all (it skips targets that are live). So the wrong
+                // guess costs one flush and one attempt, then resolves itself.
                 state.apply_rename(new, old);
-                let attempts = state
-                    .rename_failures
-                    .entry((old.clone(), new.clone()))
-                    .and_modify(|n| *n += 1)
-                    .or_insert(1)
-                    .to_owned();
-                tracing::warn!(old = %old, new = %new, auto = auto, attempts = attempts, "CLI rename refused; reverting");
+                let key = (old.clone(), new.clone());
 
-                let mut actions = vec![];
-                if attempts == 1 {
-                    actions.push(Action::FlushSessionCache {
-                        session: old.clone(),
-                    });
+                match state.rename_refusals.get(&key) {
+                    None => {
+                        tracing::warn!(old = %old, new = %new, auto = auto, "CLI rename refused by a ghost entry; flushing and retrying once");
+                        state.rename_refusals.insert(key, RenameRefusal::Flushed);
+                        if !auto {
+                            state.pending_manual_renames.push(RenameOp {
+                                old: old.clone(),
+                                new: new.clone(),
+                                is_current: false,
+                            });
+                        }
+                        Ok((
+                            true,
+                            vec![Action::FlushSessionCache {
+                                session: old.clone(),
+                            }],
+                        ))
+                    }
+                    Some(RenameRefusal::Flushed) => {
+                        // The flush was supposed to make this impossible, so
+                        // the cause is something a retry can't reach.
+                        tracing::warn!(old = %old, new = %new, auto = auto, "CLI rename refused again after flush; parking");
+                        state.rename_refusals.insert(key, RenameRefusal::Parked);
+                        state.hint = Some(format!("zellij refused to rename {old} to {new}"));
+                        Ok((true, vec![]))
+                    }
+                    Some(RenameRefusal::Parked) => Ok((false, vec![])),
                 }
-                if attempts >= MAX_RENAME_ATTEMPTS {
-                    state.hint = Some(format!("zellij keeps refusing to rename {old} to {new}"));
-                } else if !auto {
-                    state.pending_manual_renames.push(RenameOp {
-                        old: old.clone(),
-                        new: new.clone(),
-                        is_current: false,
-                    });
-                }
-                Ok((true, actions))
             }
         },
         Event::ProjectsScanned { directories } => {
@@ -512,7 +522,7 @@ fn reconcile_actions(state: &mut AppState) -> Vec<Action> {
 
 /// Re-issues refused manual (`gr`) renames queued by the `RenameCompleted`
 /// failure arm, dropping any that are no longer valid (source gone, target
-/// taken by a live session, or attempt cap reached).
+/// taken by a live session, or parked after its post-flush retry).
 fn retry_manual_renames(state: &mut AppState) -> Vec<Action> {
     let pending = std::mem::take(&mut state.pending_manual_renames);
     pending
@@ -520,7 +530,7 @@ fn retry_manual_renames(state: &mut AppState) -> Vec<Action> {
         .filter(|op| {
             state.active_sessions.contains(&op.old)
                 && !state.active_sessions.contains(&op.new)
-                && state.rename_attempts(&op.old, &op.new) < MAX_RENAME_ATTEMPTS
+                && !state.is_rename_parked(&op.old, &op.new)
         })
         .collect::<Vec<_>>()
         .iter()
@@ -1652,11 +1662,12 @@ mod tests {
     }
 
     #[test]
-    fn refused_auto_rename_flushes_then_retries_until_capped() {
-        // A refused de-escalation flushes the target's peer-session cache
-        // (the ghost-name leak that caused the refusal) exactly once, keeps
-        // being re-issued by the reconciler on subsequent snapshots, and is
-        // parked with a hint only when the attempt cap is reached.
+    fn refused_auto_rename_flushes_once_then_parks_on_the_next_refusal() {
+        // A ghost refusal (nothing live holds the target name) flushes the
+        // target's peer-session cache exactly once and is re-issued by the
+        // reconciler. Measurement says that flush always works, so a second
+        // refusal means the cause is something a retry can't reach: park it
+        // with a hint rather than re-issuing forever.
         let mut state = empty_state();
         state.active_sessions.insert("Projects:foo".to_string());
         state
@@ -1671,8 +1682,7 @@ mod tests {
             auto: true,
         };
 
-        for attempt in 1..=MAX_RENAME_ATTEMPTS {
-            // The reconciler (re-)issues the CLI de-escalation.
+        for attempt in 1..=2 {
             let actions = reconcile_actions(&mut state);
             assert!(
                 actions.iter().any(|a| matches!(
@@ -1699,10 +1709,10 @@ mod tests {
             assert!(state.active_sessions.contains("Projects:foo"));
         }
 
-        // Cap reached: parked, and the stuck name is surfaced.
+        // Parked after the post-flush retry, and the stuck name is surfaced.
         assert!(
             state.reconcile_names().is_empty(),
-            "capped rename was re-issued"
+            "parked rename was re-issued"
         );
         assert!(state.hint.is_some());
 
@@ -1714,7 +1724,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_manual_rename_is_requeued_and_success_clears_the_count() {
+    fn refused_manual_rename_is_requeued_and_success_clears_the_refusal() {
         // A refused gr rename can't be regenerated by the reconciler, so it
         // is queued and re-issued on the next authoritative snapshot; the
         // eventual success clears its failure count.
@@ -1771,7 +1781,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(state.rename_attempts("other", "fancy"), 0);
+        assert!(state.rename_refusals.is_empty());
     }
 
     #[test]
@@ -1802,7 +1812,7 @@ mod tests {
         assert!(state.active_sessions.contains("fancy"));
         assert!(!state.active_sessions.contains("other"));
         assert!(state.pending_manual_renames.is_empty());
-        assert_eq!(state.rename_attempts("other", "fancy"), 0);
+        assert!(state.rename_refusals.is_empty());
         assert!(state.hint.is_none());
     }
 
