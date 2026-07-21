@@ -33,7 +33,7 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     let inner_width = box_width.saturating_sub(2);
 
     position_cursor(row, SEARCH_BOX_MARGIN + 1);
-    print!("{}", Theme::fg(theme.colors.search_bar_border));
+    print!("{}", Theme::fg(theme.colors.search_border));
     print!("┌{}┐", "─".repeat(inner_width));
     print!("{}", Theme::reset());
 
@@ -63,9 +63,9 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     let text_len = shown.chars().count();
 
     position_cursor(row + 1, SEARCH_BOX_MARGIN + 1);
-    print!("{}", Theme::fg(theme.colors.search_bar_border));
+    print!("{}", Theme::fg(theme.colors.search_border));
     print!("│");
-    print!("{}", Theme::fg(theme.colors.text_normal));
+    print!("{}", Theme::fg(theme.colors.search_text));
     print!("{shown}");
     print!("{}", " ".repeat(text_area.saturating_sub(text_len)));
     print!(" ");
@@ -74,14 +74,14 @@ pub fn render_search_bar(row: usize, search: &SearchBarInfo, theme: &Theme, cols
     print!("{}", Theme::bg(badge_bg(search.mode, theme)));
     print!("{badge}");
     print!("{}", Theme::reset());
-    print!("{}", Theme::fg(theme.colors.search_bar_border));
+    print!("{}", Theme::fg(theme.colors.search_border));
     print!("│");
     print!("{}", Theme::reset());
 
     render_cursor(row + 1, search, text_area, offset);
 
     position_cursor(row + 2, SEARCH_BOX_MARGIN + 1);
-    print!("{}", Theme::fg(theme.colors.search_bar_border));
+    print!("{}", Theme::fg(theme.colors.search_border));
     print!("└{}┘", "─".repeat(inner_width));
     print!("{}", Theme::reset());
 
@@ -97,7 +97,7 @@ const fn badge_bg(mode: ModeBadge, theme: &Theme) -> zellij_tile::prelude::Palet
         ModeBadge::Replace => theme.colors.mode_replace_bg,
         // The name prompt shares the rename badge color (both are "typing a
         // session name", no separate theme slot).
-        ModeBadge::Rename | ModeBadge::Name => theme.colors.mode_rename_bg,
+        ModeBadge::Rename | ModeBadge::Name => theme.colors.mode_name_bg,
     }
 }
 

@@ -18,50 +18,40 @@ use zellij_tile::prelude::{PaletteColor, Styling};
 /// Color scheme for UI rendering, resolved from Zellij's [`Styling`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
-    /// Semantic color slots for all UI elements.
+    /// Per-element colors, resolved from the active Zellij theme.
     pub colors: ThemeColors,
 }
 
-/// Semantic color slots for all UI elements.
+/// One color per distinctly styleable UI element.
 ///
-/// Values are Zellij [`PaletteColor`]s (24-bit RGB or 8-bit indexed,
-/// whichever the theme defines).
+/// Every element gets its own field even when several currently resolve to the
+/// same Zellij color: sharing a *source* is a default, sharing a *field* would
+/// make two elements permanently inseparable. Values are Zellij
+/// [`PaletteColor`]s (24-bit RGB or 8-bit indexed).
+///
+/// Field names are the element names accepted in the plugin's `colors` config
+/// block, so this list is the user-facing vocabulary -- keep the two in step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeColors {
-    /// Header (title bar) text color.
-    pub header_fg: PaletteColor,
-
-    /// Selected row foreground color.
-    pub selection_fg: PaletteColor,
-    /// Selected row background color.
-    pub selection_bg: PaletteColor,
-
-    /// Normal text color.
-    pub text_normal: PaletteColor,
-    /// Dimmed text color (footer, secondary info). Renderers pair this with
-    /// the ANSI dim attribute; the color itself matches normal text.
-    pub text_dim: PaletteColor,
-
-    /// Structural chrome lines (header/footer borders).
-    pub border: PaletteColor,
-    /// The rule separating the pinned current session from the results below
-    /// it. Accent-colored (unlike [`border`](Self::border)) so the split is
-    /// clearly visible.
+    // -- chrome ------------------------------------------------------------
+    /// Outer frame lines around the whole plugin.
+    pub plugin_border: PaletteColor,
+    /// The rule separating the pinned current session from the rows below it.
+    /// Accent-colored (unlike [`plugin_border`](Self::plugin_border)) so the
+    /// split is clearly visible.
     pub separator: PaletteColor,
+    /// Screen title ("Sessions (3)", "New Session", prompt titles).
+    pub title: PaletteColor,
 
-    /// Search bar border color.
-    pub search_bar_border: PaletteColor,
-    /// Fuzzy match highlight foreground.
-    pub match_highlight_fg: PaletteColor,
-    /// Fuzzy match highlight background.
-    pub match_highlight_bg: PaletteColor,
+    // -- search bar --------------------------------------------------------
+    /// Search box border.
+    pub search_border: PaletteColor,
+    /// The `> ` (or `Rename: ` / `Name: `) prompt prefix.
+    pub search_prompt: PaletteColor,
+    /// Query text the user has typed.
+    pub search_text: PaletteColor,
 
-    /// Empty state message color.
-    pub empty_state_fg: PaletteColor,
-
-    /// Row marker color (`* ` current session / `~ ` pending rename).
-    pub active_session_fg: PaletteColor,
-
+    // -- mode badge --------------------------------------------------------
     /// Badge text color (shared by all mode badges).
     pub mode_badge_fg: PaletteColor,
     /// NORMAL badge background.
@@ -72,47 +62,98 @@ pub struct ThemeColors {
     pub mode_visual_bg: PaletteColor,
     /// REPLACE badge background.
     pub mode_replace_bg: PaletteColor,
-    /// RENAME badge background.
-    pub mode_rename_bg: PaletteColor,
+    /// NAME/RENAME badge background.
+    pub mode_name_bg: PaletteColor,
+
+    // -- result rows -------------------------------------------------------
+    /// Row text (session or directory name) on an unselected row.
+    pub row_text: PaletteColor,
+    /// The path column shown beside a row's name.
+    pub row_path: PaletteColor,
+    /// Selected row foreground.
+    pub row_selected_fg: PaletteColor,
+    /// Selected row background.
+    pub row_selected_bg: PaletteColor,
+    /// Fuzzy-match highlight foreground.
+    pub match_fg: PaletteColor,
+    /// Fuzzy-match highlight background.
+    pub match_bg: PaletteColor,
+    /// The `* ` marker on the current session's row.
+    pub current_marker: PaletteColor,
+
+    // -- footer / empty state ---------------------------------------------
+    /// Footer hint line.
+    pub footer_text: PaletteColor,
+    /// Empty-state headline ("no matching sessions").
+    pub empty_text: PaletteColor,
+    /// Empty-state secondary line.
+    pub empty_hint: PaletteColor,
+
+    // -- help overlay ------------------------------------------------------
+    /// Help overlay border.
+    pub help_border: PaletteColor,
+    /// Key names in the help overlay.
+    pub help_key: PaletteColor,
+    /// Descriptions in the help overlay.
+    pub help_text: PaletteColor,
+    /// Centered note lines in the help overlay.
+    pub help_note: PaletteColor,
 }
 
 impl Theme {
-    /// Resolves the semantic slots from a Zellij [`Styling`].
+    /// Resolves every element's default color from a Zellij [`Styling`].
     ///
     /// Mapping rationale (hues named after Zellij's own default theme):
-    /// - list rows use the `text`/`list` declarations, like Zellij's lists;
-    /// - the search box and the current-session separator use
+    /// - rows use the `text`/`list` declarations, like Zellij's own lists;
+    /// - the search box, the separator and the help overlay use
     ///   `frame_selected` ("the focused thing" -- green by default);
-    /// - chrome borders use `frame_unselected` when the theme defines it,
+    /// - outer chrome uses `frame_unselected` when the theme defines it,
     ///   else the text background (subtle either way);
     /// - the mode badge is a Zellij ribbon (`ribbon_selected` = the status
     ///   bar's active-mode block); per-mode backgrounds pull distinct accents:
     ///   NORMAL = ribbon background (green), INSERT = `emphasis_1` (cyan),
     ///   VISUAL = `emphasis_3` (magenta), REPLACE = `exit_code_error` (red),
-    ///   RENAME = `emphasis_0` (orange).
+    ///   NAME = `emphasis_0` (orange).
+    ///
+    /// Several elements share a source here; that is only a *default*. Each
+    /// has its own field (and its own config key), so any of them can be
+    /// pointed elsewhere without dragging the others along.
     #[must_use]
     pub fn from_styling(s: &Styling) -> Self {
         let text = s.text_unselected;
         Self {
             colors: ThemeColors {
-                header_fg: s.table_title.base,
-                selection_fg: s.list_selected.base,
-                selection_bg: s.list_selected.background,
-                text_normal: text.base,
-                text_dim: text.base,
-                border: s.frame_unselected.map_or(text.background, |d| d.base),
+                plugin_border: s.frame_unselected.map_or(text.background, |d| d.base),
                 separator: s.frame_selected.base,
-                search_bar_border: s.frame_selected.base,
-                match_highlight_fg: text.background,
-                match_highlight_bg: text.emphasis_0,
-                empty_state_fg: text.emphasis_1,
-                active_session_fg: text.emphasis_0,
+                title: s.table_title.base,
+
+                search_border: s.frame_selected.base,
+                search_prompt: text.base,
+                search_text: text.base,
+
                 mode_badge_fg: s.ribbon_selected.base,
                 mode_normal_bg: s.ribbon_selected.background,
                 mode_insert_bg: text.emphasis_1,
                 mode_visual_bg: text.emphasis_3,
                 mode_replace_bg: s.exit_code_error.base,
-                mode_rename_bg: text.emphasis_0,
+                mode_name_bg: text.emphasis_0,
+
+                row_text: text.base,
+                row_path: text.base,
+                row_selected_fg: s.list_selected.base,
+                row_selected_bg: s.list_selected.background,
+                match_fg: text.background,
+                match_bg: text.emphasis_0,
+                current_marker: text.emphasis_0,
+
+                footer_text: text.base,
+                empty_text: text.emphasis_1,
+                empty_hint: text.base,
+
+                help_border: s.frame_selected.base,
+                help_key: text.emphasis_0,
+                help_text: text.base,
+                help_note: text.base,
             },
         }
     }
@@ -188,8 +229,11 @@ mod tests {
     fn default_theme_resolves_from_zellij_default_styling() {
         let styling = Styling::default();
         let theme = Theme::default();
-        assert_eq!(theme.colors.text_normal, styling.text_unselected.base);
-        assert_eq!(theme.colors.selection_bg, styling.list_selected.background);
+        assert_eq!(theme.colors.row_text, styling.text_unselected.base);
+        assert_eq!(
+            theme.colors.row_selected_bg,
+            styling.list_selected.background
+        );
         assert_eq!(theme.colors.separator, styling.frame_selected.base);
         assert_eq!(
             theme.colors.mode_normal_bg,

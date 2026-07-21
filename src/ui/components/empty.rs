@@ -29,8 +29,8 @@ use crate::ui::viewmodel::EmptyState;
 /// [left padding] subtitle [right padding]
 /// ```
 ///
-/// Both lines are horizontally centered. The message uses the `empty_state_fg`
-/// theme color, and the subtitle uses `text_dim` with dim styling. The message
+/// Both lines are horizontally centered. The message uses the `empty_text`
+/// theme color, and the subtitle uses `empty_hint` with dim styling. The message
 /// is positioned starting at row 6, with the subtitle at row 7.
 ///
 /// # Example
@@ -52,7 +52,7 @@ pub fn render_empty_state(empty: &EmptyState, theme: &Theme, cols: usize) {
     let msg_padding = (cols.saturating_sub(msg_len)) / 2;
 
     position_cursor(6, 1);
-    print!("{}", Theme::fg(theme.colors.empty_state_fg));
+    print!("{}", Theme::fg(theme.colors.empty_text));
     print!("{}", " ".repeat(msg_padding));
     print!("{}", empty.message);
     print!("{}", " ".repeat(cols.saturating_sub(msg_padding + msg_len)));
@@ -63,7 +63,7 @@ pub fn render_empty_state(empty: &EmptyState, theme: &Theme, cols: usize) {
 
     position_cursor(7, 1);
     print!("{}", Theme::dim());
-    print!("{}", Theme::fg(theme.colors.text_dim));
+    print!("{}", Theme::fg(theme.colors.empty_hint));
     print!("{}", " ".repeat(sub_padding));
     print!("{}", empty.subtitle);
     print!("{}", " ".repeat(cols.saturating_sub(sub_padding + sub_len)));

@@ -79,7 +79,7 @@ pub fn position_cursor(row: usize, col: usize) {
 ///
 /// Prints to stdout using ANSI escape sequences:
 /// - Normal sections: Theme default text color
-/// - Highlighted sections: `match_highlight_fg` + `match_highlight_bg`
+/// - Highlighted sections: `match_fg` + `match_bg`
 /// - Selection restoration: Re-applies selection colors after highlights
 ///
 /// # Example
@@ -112,15 +112,15 @@ pub fn render_highlighted_text(
             print!("{normal_section}");
         }
 
-        print!("{}", Theme::fg(theme.colors.match_highlight_fg));
-        print!("{}", Theme::bg(theme.colors.match_highlight_bg));
+        print!("{}", Theme::fg(theme.colors.match_fg));
+        print!("{}", Theme::bg(theme.colors.match_bg));
         let highlighted_section: String = chars[start..end.min(chars.len())].iter().collect();
         print!("{highlighted_section}");
         print!("{}", Theme::reset());
 
         if is_selected {
-            print!("{}", Theme::fg(theme.colors.selection_fg));
-            print!("{}", Theme::bg(theme.colors.selection_bg));
+            print!("{}", Theme::fg(theme.colors.row_selected_fg));
+            print!("{}", Theme::bg(theme.colors.row_selected_bg));
         }
 
         current_pos = end;

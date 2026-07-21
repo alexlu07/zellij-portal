@@ -522,8 +522,8 @@ mod config_tests {
         // A single-theme override resolves without naming it.
         let cfg = config(&[("theme_override", kdl)]);
         let theme = override_theme(&cfg).expect("single-theme override should resolve");
-        assert_eq!(theme.colors.text_normal, PaletteColor::Rgb((1, 2, 3)));
-        assert_eq!(theme.colors.active_session_fg, PaletteColor::Rgb((7, 8, 9)));
+        assert_eq!(theme.colors.row_text, PaletteColor::Rgb((1, 2, 3)));
+        assert_eq!(theme.colors.current_marker, PaletteColor::Rgb((7, 8, 9)));
 
         // Naming it works too; a wrong name falls back to the live theme.
         assert!(override_theme(&config(&[("theme_override", kdl), ("theme", "pinned")])).is_some());
@@ -551,7 +551,7 @@ mod config_tests {
         }"##;
         let theme = override_theme(&config(&[("theme_override", styled_body)]))
             .expect("styled body should resolve");
-        assert_eq!(theme.colors.text_normal, PaletteColor::Rgb((1, 2, 3)));
+        assert_eq!(theme.colors.row_text, PaletteColor::Rgb((1, 2, 3)));
 
         let palette_body = r##"fg "#010203"
             bg "#040506"
@@ -568,7 +568,7 @@ mod config_tests {
             .expect("palette body should resolve");
         // Zellij's own palette->styling conversion feeds `white` (not `fg`)
         // into the text base slot.
-        assert_eq!(theme.colors.text_normal, PaletteColor::Rgb((31, 32, 33)));
+        assert_eq!(theme.colors.row_text, PaletteColor::Rgb((31, 32, 33)));
     }
 
     #[test]

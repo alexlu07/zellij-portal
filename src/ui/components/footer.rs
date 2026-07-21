@@ -17,7 +17,7 @@ pub fn render_footer(row: usize, footer: &FooterInfo, theme: &Theme, cols: usize
     let width = cols.saturating_sub(2 * H_PAD);
     position_cursor(row, H_PAD + 1);
     print!("{}", Theme::dim());
-    print!("{}", Theme::fg(theme.colors.text_dim));
+    print!("{}", Theme::fg(theme.colors.footer_text));
 
     let text: String = footer.text.chars().take(width.saturating_sub(1)).collect();
     print!(" {text}");

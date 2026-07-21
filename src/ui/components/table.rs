@@ -82,21 +82,21 @@ fn render_table_row(row: usize, item: &DisplayItem, theme: &Theme, cols: usize) 
     position_cursor(row, H_PAD + 1);
 
     if item.is_selected {
-        print!("{}", Theme::fg(theme.colors.selection_fg));
-        print!("{}", Theme::bg(theme.colors.selection_bg));
+        print!("{}", Theme::fg(theme.colors.row_selected_fg));
+        print!("{}", Theme::bg(theme.colors.row_selected_bg));
     } else {
-        print!("{}", Theme::fg(theme.colors.text_normal));
+        print!("{}", Theme::fg(theme.colors.row_text));
     }
 
     // Fixed-width marker column: "* " for the current session, spaces
     // otherwise -- so names align across rows.
     let indicator = if item.is_current_session { "* " } else { "  " };
-    print!("{}", Theme::fg(theme.colors.active_session_fg));
+    print!("{}", Theme::fg(theme.colors.current_marker));
     print!("{indicator}");
     if item.is_selected {
-        print!("{}", Theme::fg(theme.colors.selection_fg));
+        print!("{}", Theme::fg(theme.colors.row_selected_fg));
     } else {
-        print!("{}", Theme::fg(theme.colors.text_normal));
+        print!("{}", Theme::fg(theme.colors.row_text));
     }
 
     if item.highlight_ranges.is_empty() {
