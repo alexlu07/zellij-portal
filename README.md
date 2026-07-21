@@ -172,7 +172,7 @@ plugin location="..." {
 
 `theme_override` swaps the whole palette. To restyle *one* thing, use the
 `colors` block: every element the plugin draws has its own name, and each is
-independently settable.
+independently settable. Full element reference in [THEMING.md](THEMING.md).
 
 ```kdl
 plugin location="..." {
@@ -231,9 +231,9 @@ A string value holding a full `themes { name { ... } }` document also works
 live in the config rather than a file path: the plugin sandbox cannot read
 arbitrary host files.
 
-**See [THEMING.md](THEMING.md)** for the full mapping of which theme slot
-colors which part of the UI, an annotated diagram, and complete override
-examples in both formats.
+**See [THEMING.md](THEMING.md)** for the full element table (which theme slot
+feeds which part of the UI), an annotated diagram, the `colors` reference, and
+complete override examples in both formats.
 
 ## Usage
 
