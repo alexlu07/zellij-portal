@@ -39,10 +39,10 @@ use crate::ui::viewmodel::HeaderInfo;
 /// use crate::ui::viewmodel::HeaderInfo;
 /// use crate::ui::Theme;
 ///
-/// let header = HeaderInfo { title: "Zessionizer".to_string() };
+/// let header = HeaderInfo { title: "Portal".to_string() };
 /// let theme = Theme::default();
 /// let next_row = render_header(1, &header, &theme, 80);
-/// // Output: "                                  Zessionizer                                  "
+/// // Output: "                                  Portal                                  "
 /// ```
 pub fn render_header(row: usize, header: &HeaderInfo, theme: &Theme, cols: usize) -> usize {
     let width = cols.saturating_sub(2 * H_PAD);

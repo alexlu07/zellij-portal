@@ -1,15 +1,15 @@
 [package]
-name = "zessionizer"
+name = "zellij-portal"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.70"
-authors = ["Omar Baranek <obaranek.dev@icloud.com>"]
-description = "A Zellij plugin for managing project sessions with VIM-like keybindings, fuzzy search, and frecency-based ranking"
+authors = ["Alex Lu <alexlu314@gmail.com>"]
+description = "A Zellij plugin for fuzzy-searching, creating, and switching between project sessions, with a telescope-style UI and vim keybindings"
 license = "MIT"
 readme = "README.md"
-homepage = "https://github.com/obaranek/zessionizer"
-repository = "https://github.com/obaranek/zessionizer"
-documentation = "https://github.com/obaranek/zessionizer#readme"
+homepage = "https://github.com/alexlu07/zellij-portal"
+repository = "https://github.com/alexlu07/zellij-portal"
+documentation = "https://github.com/alexlu07/zellij-portal#readme"
 keywords = ["zellij", "plugin", "terminal", "session-manager", "vim"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = [
@@ -20,7 +20,7 @@ exclude = [
 ]
 
 [lib]
-name = "zessionizer"
+name = "portal"
 path = "src/lib.rs"
 # The `///` examples throughout the crate are illustrative and use in-crate
 # `crate::` paths, which cannot compile as standalone doctests. Disable doctest
@@ -28,7 +28,7 @@ path = "src/lib.rs"
 doctest = false
 
 [[bin]]
-name = "zessionizer"
+name = "portal"
 path = "src/main.rs"
 
 [dependencies]

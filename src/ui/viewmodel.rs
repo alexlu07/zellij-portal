@@ -23,7 +23,7 @@
 //!         highlight_ranges: vec![(0, 2)],
 //!     }],
 //!     selected_index: 0,
-//!     header: HeaderInfo { title: "Zessionizer".to_string() },
+//!     header: HeaderInfo { title: "Portal".to_string() },
 //!     footer: FooterInfo { text: "? help".to_string() },
 //!     empty_state: None,
 //!     search_bar: None,

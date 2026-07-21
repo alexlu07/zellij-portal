@@ -1,6 +1,6 @@
-//! Zessionizer: A Zellij plugin for intelligent project and session management.
+//! Portal: A Zellij plugin for intelligent project and session management.
 //!
-//! Zessionizer is a terminal multiplexer plugin that provides:
+//! Portal is a terminal multiplexer plugin that provides:
 //! - Fuzzy-searchable project switching with frecency-based ranking
 //! - Automatic project discovery via filesystem scanning
 //! - Session management with creation, switching, and deletion
@@ -65,7 +65,7 @@
 //! ```kdl
 //! // ~/.config/zellij/layouts/default.kdl
 //! pane {
-//!     plugin location="file:/path/to/zessionizer.wasm" {
+//!     plugin location="file:/path/to/portal.wasm" {
 //!         scan_paths "~/Git,~/Projects"
 //!         scan_depth "4"
 //!         trace_level "info"
@@ -86,7 +86,7 @@
 //!
 //! 2. **Session Update**:
 //!    - Run filesystem scan via `find` command
-//!    - Parse project directories (by finding `.git` dirs or `.zessionizer` files)
+//!    - Parse project directories (by finding `.git` dirs or `.portal` files)
 //!    - Send `AddProjects` message to worker
 //!
 //! 3. **Worker Processing**:
@@ -104,7 +104,7 @@
 //! ## Basic Usage (Library)
 //!
 //! ```rust
-//! use zessionizer::{Config, initialize, handle_event, Event};
+//! use portal::{Config, initialize, handle_event, Event};
 //!
 //! // Initialize application
 //! let config = Config {
@@ -121,20 +121,20 @@
 //!     let actions = handle_event(&mut state, &event)?;
 //!     // Execute actions...
 //! }
-//! # Ok::<(), zessionizer::ZessionizerError>(())
+//! # Ok::<(), portal::PortalError>(())
 //! ```
 //!
 //! ## Worker Usage
 //!
 //! ```rust
-//! use zessionizer::worker::{WorkerMessage, ZessionizerWorker};
+//! use portal::worker::{WorkerMessage, PortalWorker};
 //! use zellij_tile::prelude::*;
 //!
 //! // In worker thread
-//! let mut worker = ZessionizerWorker::default();
+//! let mut worker = PortalWorker::default();
 //! let message = WorkerMessage::load_projects(false);
 //! worker.update(Event::CustomMessage(
-//!     "zessionizer".to_string(),
+//!     "portal".to_string(),
 //!     serde_json::to_string(&message).unwrap()
 //! ));
 //! ```
@@ -189,7 +189,7 @@ pub use app::{
     handle_event, Action, AppState, EditorMode, Event, KeyCode, KeyPress, LineEditor,
     RenameOutcome, Screen,
 };
-pub use domain::{Project, Result, ZessionizerError};
+pub use domain::{PortalError, Project, Result};
 pub use ui::Theme;
 
 use std::collections::BTreeMap;
@@ -202,7 +202,7 @@ use std::collections::BTreeMap;
 /// # Example
 ///
 /// ```kdl
-/// plugin location="file:/path/to/zessionizer.wasm" {
+/// plugin location="file:/path/to/portal.wasm" {
 ///     scan_paths "~/Git,~/Projects"
 ///     scan_depth "4"
 ///     trace_level "debug"
@@ -338,7 +338,7 @@ impl Config {
     ///
     /// ```rust
     /// use std::collections::BTreeMap;
-    /// use zessionizer::Config;
+    /// use portal::Config;
     ///
     /// let mut map = BTreeMap::new();
     /// map.insert("scan_paths".to_string(), "~/Projects,~/Code".to_string());
@@ -430,7 +430,7 @@ impl Config {
 /// # Example
 ///
 /// ```rust
-/// use zessionizer::{Config, initialize};
+/// use portal::{Config, initialize};
 ///
 /// let config = Config {
 ///     trace_level: Some("debug".to_string()),
@@ -441,7 +441,7 @@ impl Config {
 /// // State is ready for event processing
 /// ```
 pub fn initialize(config: &Config) -> AppState {
-    tracing::debug!("initializing zessionizer plugin");
+    tracing::debug!("initializing portal plugin");
 
     // Zellij's default theme; the runtime replaces it with the live theme on
     // the first ModeUpdate, or with `override_theme` when one is configured.

@@ -31,9 +31,9 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 ///
 /// # File Location
 ///
-/// Traces are written to: `~/.local/share/zellij/zessionizer/zessionizer-otlp.json`
+/// Traces are written to: `~/.local/share/zellij/portal/portal-otlp.json`
 ///
-/// The plugin uses `/data/zessionizer-otlp.json` in Zellij's sandbox environment,
+/// The plugin uses `/data/portal-otlp.json` in Zellij's sandbox environment,
 /// which typically maps to the path above when Zellij is started from the user's
 /// home directory.
 ///
@@ -46,8 +46,8 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 /// # Example
 ///
 /// ```rust
-/// use zessionizer::observability::init_tracing;
-/// use zessionizer::Config;
+/// use portal::observability::init_tracing;
+/// use portal::Config;
 ///
 /// let config = Config {
 ///     trace_level: Some("debug".to_string()),
@@ -70,15 +70,12 @@ pub fn init_tracing(config: &Config) {
         return;
     }
 
-    let resource = Resource::new(vec![opentelemetry::KeyValue::new(
-        "service.name",
-        "Zessionizer",
-    )]);
+    let resource = Resource::new(vec![opentelemetry::KeyValue::new("service.name", "Portal")]);
 
-    let trace_file = data_dir.join("zessionizer-otlp.json");
+    let trace_file = data_dir.join("portal-otlp.json");
     let provider = tracer::create_tracer_provider(trace_file, resource);
 
-    let tracer = provider.tracer("Zessionizer");
+    let tracer = provider.tracer("Portal");
     let otel_layer = OpenTelemetryLayer::new(tracer);
 
     let subscriber = tracing_subscriber::registry()

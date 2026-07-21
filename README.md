@@ -1,6 +1,6 @@
-# Zessionizer
+# Portal
 
-A **Project Session Manager** for [Zellij](https://zellij.dev) with VIM-like keybindings. Zessionizer provides fuzzy-searchable project switching with intelligent frecency-based ranking, automatic project discovery (Git repositories and `.zessionizer` marker files), and seamless session management.
+A **Project Session Manager** for [Zellij](https://zellij.dev) with VIM-like keybindings. Portal provides fuzzy-searchable project switching with intelligent frecency-based ranking, automatic project discovery (Git repositories and `.portal` marker files), and seamless session management.
 
 ## Screenshots
 
@@ -45,18 +45,18 @@ rustup target add wasm32-wasip1
 
 ```bash
 # Clone the repository
-git clone https://github.com/obaranek/zessionizer.git
-cd zessionizer
+git clone https://github.com/alexlu07/zellij-portal.git
+cd portal
 
 # Build and install
 make install
 ```
 
-The plugin will be installed to `~/.config/zellij/plugins/zessionizer.wasm`.
+The plugin will be installed to `~/.config/zellij/plugins/portal.wasm`.
 
 ## Configuration
 
-Add Zessionizer to your Zellij configuration file at `~/.config/zellij/config.kdl`:
+Add Portal to your Zellij configuration file at `~/.config/zellij/config.kdl`:
 
 ### Basic Configuration
 
@@ -64,7 +64,7 @@ First, define the plugin in the `plugins` section:
 
 ```kdl
 plugins {
-    zessionizer location="file:~/.config/zellij/plugins/zessionizer.wasm" {
+    portal location="file:~/.config/zellij/plugins/portal.wasm" {
         scan_paths "~/Projects"
         cwd "/Users/johndoe"
     }
@@ -77,7 +77,7 @@ Then reference it in your keybindings:
 keybinds {
     session {
         bind "p" {
-            LaunchOrFocusPlugin "zessionizer" {
+            LaunchOrFocusPlugin "portal" {
                 floating true
                 move_to_focused_tab true
             }
@@ -93,7 +93,7 @@ Define the plugin with all available options:
 
 ```kdl
 plugins {
-    zessionizer location="file:~/.config/zellij/plugins/zessionizer.wasm" {
+    portal location="file:~/.config/zellij/plugins/portal.wasm" {
         // Comma-separated paths to scan for Git repositories
         scan_paths "~/Projects,~/Work,~/Code"
 
@@ -116,7 +116,7 @@ Then reference it in your keybindings:
 keybinds {
     session {
         bind "p" {
-            LaunchOrFocusPlugin "zessionizer" {
+            LaunchOrFocusPlugin "portal" {
                 floating true
                 move_to_focused_tab true
             }
@@ -130,7 +130,7 @@ keybinds {
 
 | Option         | Type   | Default               | Description |
 |----------------|--------|-----------------------|-------------|
-| `scan_paths`   | String | `"~/Projects"`        | Comma-separated paths to scan for projects (Git repositories and `.zessionizer` marker files) |
+| `scan_paths`   | String | `"~/Projects"`        | Comma-separated paths to scan for projects (Git repositories and `.portal` marker files) |
 | `scan_depth`   | String | `"4"`                 | Maximum directory depth for scanning (1-10 recommended) |
 | `cwd`          | String | -                     | Full path of working directory for the plugin. Ex: `/Users/johndoe` |
 | `layout`       | String | -                     | Layout for sessions the plugin creates: a Zellij layout name (builtin like `"compact"`, or a `.kdl` in your layout dir) or a path to a KDL file. Unset = your Zellij `default_layout`, exactly like a plain `zellij` launch |
@@ -239,7 +239,7 @@ complete override examples in both formats.
 
 ### Opening the Plugin
 
-Press `Alt o` to enter session mode, then press `p` to open Zessionizer.
+Press `Alt o` to enter session mode, then press `p` to open Portal.
 
 ### Keybindings
 
@@ -280,7 +280,7 @@ Press `Alt o` to enter session mode, then press `p` to open Zessionizer.
 
 ### Workflow
 
-1. **Open Zessionizer**: Press `Alt o` then `p`
+1. **Open Portal**: Press `Alt o` then `p`
 2. **Find a Project**:
    - Type `/` to search
    - Type part of the project name (fuzzy matching)
@@ -297,7 +297,7 @@ Press `Alt o` to enter session mode, then press `p` to open Zessionizer.
 
 ### Frecency Algorithm
 
-Zessionizer ranks projects using a **frecency** algorithm that combines:
+Portal ranks projects using a **frecency** algorithm that combines:
 
 - **Frequency**: How often you access a project
 - **Recency**: When you last accessed it
@@ -306,22 +306,22 @@ This means your most-used and recently-used projects always appear at the top.
 
 ### Project Discovery
 
-Zessionizer automatically discovers projects through real-time filesystem monitoring:
+Portal automatically discovers projects through real-time filesystem monitoring:
 
 1. **Permission request** - Plugin requests filesystem and command execution permissions on startup
 2. **Initial scan** - After permissions granted, scans configured paths for existing projects
 3. **Real-time monitoring** - Filesystem events automatically detect new/modified/deleted projects
 4. Each scan searches configured paths for:
    - Directories containing a `.git` folder (Git repositories)
-   - Directories containing a `.zessionizer` marker file (non-Git projects)
+   - Directories containing a `.portal` marker file (non-Git projects)
 5. Discovered projects are:
    - Stored in a JSON file in Zellij's per-plugin cache dir (the `/cache` mount: `<zellij cache dir>/<plugin-url>/plugin_cache/projects.json`)
    - Ranked by frecency score (frequency + recency)
    - Automatically added without duplicates
 
-**Tip:** To track a non-Git directory as a project, simply create an empty `.zessionizer` file in that directory:
+**Tip:** To track a non-Git directory as a project, simply create an empty `.portal` file in that directory:
 ```bash
-touch /path/to/your/project/.zessionizer
+touch /path/to/your/project/.portal
 ```
 
 ### Session Management
@@ -418,7 +418,7 @@ make fmt        # Format code
 ### Project Structure
 
 ```
-zessionizer/
+portal/
 ├── src/
 │   ├── main.rs          # Zellij plugin entry point
 │   ├── lib.rs           # Library root
@@ -438,13 +438,13 @@ zessionizer/
 Enable tracing by adding `trace_level` to your config:
 
 ```kdl
-LaunchOrFocusPlugin "file:~/.config/zellij/plugins/zessionizer.wasm" {
+LaunchOrFocusPlugin "file:~/.config/zellij/plugins/portal.wasm" {
     floating true
     trace_level "debug"
 }
 ```
 
-Traces are written to `~/.local/share/zessionizer/zessionizer-otlp.json` in OTLP JSON format.
+Traces are written to `~/.local/share/portal/portal-otlp.json` in OTLP JSON format.
 
 ## Uninstalling
 
@@ -455,7 +455,7 @@ make uninstall
 To also remove the storage data:
 
 ```bash
-rm -rf "$HOME/Library/Caches/org.Zellij-Contributors.Zellij"/*/file*zessionizer*   # macOS; on Linux under ~/.cache/zellij
+rm -rf "$HOME/Library/Caches/org.Zellij-Contributors.Zellij"/*/file*portal*   # macOS; on Linux under ~/.cache/zellij
 ```
 
 ## Contributing

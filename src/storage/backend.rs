@@ -25,7 +25,7 @@ use crate::storage::models::{ProjectRecord, SessionRecord};
 /// # Examples
 ///
 /// ```no_run
-/// use zessionizer::storage::{Storage, JsonStorage};
+/// use portal::storage::{Storage, JsonStorage};
 /// use std::path::PathBuf;
 ///
 /// let mut storage = JsonStorage::new(PathBuf::from("/tmp/projects.json"))?;

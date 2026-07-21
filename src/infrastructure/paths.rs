@@ -30,7 +30,7 @@ const TILDE_PREFIX: &str = "~/";
 const SANDBOX_ROOT: &str = "/host";
 const SANDBOX_PREFIX: &str = "/host/";
 
-/// Returns the data directory for Zessionizer storage: the `/cache` mount.
+/// Returns the data directory for Portal storage: the `/cache` mount.
 ///
 /// `/cache` is the only sandbox mount that is stable across sessions and
 /// instances: Zellij maps it to `ZELLIJ_CACHE_DIR/<plugin-url>/plugin_cache`,

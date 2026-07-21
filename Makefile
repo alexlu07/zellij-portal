@@ -1,4 +1,4 @@
-# Zessionizer - Zellij Project Session Manager
+# Portal - Zellij Project Session Manager
 # Makefile for building and installing the plugin
 
 .PHONY: help build install clean test e2e check uninstall all
@@ -7,7 +7,7 @@
 .DEFAULT_GOAL := help
 
 # Configuration
-PLUGIN_NAME := zessionizer
+PLUGIN_NAME := portal
 WASM_TARGET := wasm32-wasip1
 PLUGIN_DIR := $(HOME)/.config/zellij/plugins
 # Storage lives in Zellij's per-plugin cache mount (/cache inside the sandbox):
@@ -20,7 +20,7 @@ WASM_FILE := $(BUILD_DIR)/$(PLUGIN_NAME).wasm
 CARGO_FLAGS := --release --target $(WASM_TARGET)
 
 help: ## Show this help message
-	@echo "Zessionizer - Zellij Project Session Manager"
+	@echo "Portal - Zellij Project Session Manager"
 	@echo ""
 	@echo "Available targets:"
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'

@@ -32,7 +32,7 @@ impl SpanFormatter {
     /// Creates a complete OTLP JSON structure with:
     /// - `resourceSpans`: Array of resource-scope-span groupings
     /// - `resource.attributes`: Service name and metadata
-    /// - `scopeSpans`: Array containing spans for the "Zessionizer" scope
+    /// - `scopeSpans`: Array containing spans for the "Portal" scope
     /// - `spans`: Array of span data
     ///
     /// # Parameters
@@ -50,10 +50,10 @@ impl SpanFormatter {
     /// {
     ///   "resourceSpans": [{
     ///     "resource": {
-    ///       "attributes": [{"key": "service.name", "value": {"stringValue": "Zessionizer"}}]
+    ///       "attributes": [{"key": "service.name", "value": {"stringValue": "Portal"}}]
     ///     },
     ///     "scopeSpans": [{
-    ///       "scope": {"name": "Zessionizer"},
+    ///       "scope": {"name": "Portal"},
     ///       "spans": [...]
     ///     }]
     ///   }]
@@ -81,7 +81,7 @@ impl SpanFormatter {
                 },
                 "scopeSpans": [{
                     "scope": {
-                        "name": "Zessionizer",
+                        "name": "Portal",
                     },
                     "spans": spans_json
                 }]

@@ -11,7 +11,7 @@
 //! - **Best for**: < 1000 projects, infrequent writes
 //! - **Binary size**: ~1.8MB (no external dependencies)
 
-use crate::domain::error::{Result, ZessionizerError};
+use crate::domain::error::{PortalError, Result};
 use crate::storage::backend::Storage;
 use crate::storage::models::{ProjectRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
@@ -111,7 +111,7 @@ impl JsonStorage {
     /// # Examples
     ///
     /// ```no_run
-    /// use zessionizer::storage::JsonStorage;
+    /// use portal::storage::JsonStorage;
     /// use std::path::PathBuf;
     ///
     /// let storage = JsonStorage::new(PathBuf::from("/tmp/projects.json"))?;
@@ -154,7 +154,7 @@ impl JsonStorage {
     fn load_from_file(path: &PathBuf) -> Result<StorageData> {
         let contents = std::fs::read_to_string(path)?;
         let data: StorageData = serde_json::from_str(&contents)
-            .map_err(|e| ZessionizerError::Storage(format!("failed to parse JSON: {e}")))?;
+            .map_err(|e| PortalError::Storage(format!("failed to parse JSON: {e}")))?;
 
         tracing::debug!(
             version = data.version,
@@ -186,7 +186,7 @@ impl JsonStorage {
         tracing::debug!(path = ?self.file_path, "saving storage data");
 
         let json = serde_json::to_string_pretty(&self.data)
-            .map_err(|e| ZessionizerError::Storage(format!("failed to serialize JSON: {e}")))?;
+            .map_err(|e| PortalError::Storage(format!("failed to serialize JSON: {e}")))?;
 
         let tmp_path = self.file_path.with_extension("tmp");
 
@@ -298,7 +298,7 @@ impl Storage for JsonStorage {
             .data
             .projects
             .get_mut(path)
-            .ok_or_else(|| ZessionizerError::Storage(format!("project not found: {path}")))?;
+            .ok_or_else(|| PortalError::Storage(format!("project not found: {path}")))?;
 
         project.last_accessed = Some(timestamp);
         project.access_count = project.access_count.saturating_add(1);

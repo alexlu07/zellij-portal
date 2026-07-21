@@ -150,7 +150,7 @@ impl FileWriter {
     ///
     /// Backups are named: `<original_name>.json.<unix_timestamp>`
     ///
-    /// Example: `zessionizer-otlp.json.1234567890`
+    /// Example: `portal-otlp.json.1234567890`
     fn rotate_files(&self) -> std::io::Result<()> {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

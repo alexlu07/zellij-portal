@@ -401,7 +401,7 @@ impl Drop for World {
 }
 
 fn wasm_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/wasm32-wasip1/release/zessionizer.wasm")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/wasm32-wasip1/release/portal.wasm")
 }
 
 /// Maps the picker queries used in these tests to the directory they select.

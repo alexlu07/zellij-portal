@@ -4,7 +4,7 @@
 //! operations asynchronously to avoid blocking the main plugin rendering loop. It
 //! includes distributed tracing support for cross-thread observability.
 
-use crate::domain::error::{Result, ZessionizerError};
+use crate::domain::error::{PortalError, Result};
 use crate::domain::Project;
 use crate::infrastructure::paths;
 use crate::storage::backend::Storage;
@@ -21,13 +21,13 @@ use zellij_tile::shim::post_message_to_plugin;
 /// messages sent from the main plugin thread. The storage backend is
 /// initialized lazily on first message receipt.
 #[derive(Serialize, Deserialize, Default)]
-pub struct ZessionizerWorker {
+pub struct PortalWorker {
     /// Storage backend, initialized lazily on first use.
     #[serde(skip)]
     storage: Option<Box<dyn Storage>>,
 }
 
-impl ZessionizerWorker {
+impl PortalWorker {
     /// Creates a new worker with an initialized storage backend.
     ///
     /// Uses JSON file storage for persisting project and session data.
@@ -51,7 +51,7 @@ impl ZessionizerWorker {
     fn get_storage(&mut self) -> Result<&mut Box<dyn Storage>> {
         self.storage
             .as_mut()
-            .ok_or_else(|| ZessionizerError::Worker("Storage not initialized".to_string()))
+            .ok_or_else(|| PortalError::Worker("Storage not initialized".to_string()))
     }
 
     /// Converts a storage-layer `ProjectRecord` to a domain `Project`.
@@ -331,7 +331,7 @@ pub fn read_snapshot() -> Result<(WorkerResponse, WorkerResponse)> {
     sort_by_frecency(&mut records);
     let projects = records
         .into_iter()
-        .map(ZessionizerWorker::project_record_to_project)
+        .map(PortalWorker::project_record_to_project)
         .collect();
 
     let sessions = storage
@@ -368,7 +368,7 @@ fn init_worker_tracing() {
 static WORKER_TRACING_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-impl ZellijWorker<'_> for ZessionizerWorker {
+impl ZellijWorker<'_> for PortalWorker {
     /// Handles incoming messages from the main plugin thread.
     ///
     /// This is the Zellij worker interface entry point. It:

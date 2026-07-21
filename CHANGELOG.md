@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.0] - 2025-11-01
 
 ### Added
-- Initial release of Zessionizer
+- Initial release of Portal
 - Project session management with VIM-like keybindings
 - Frecency-based project ranking (combines frequency and recency)
 - Fuzzy search for filtering projects and sessions
@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `Esc`: Exit search/close plugin
 - **Search**: Multi-token fuzzy search with highlight visualization
 - **Frecency**: Smart ranking based on access patterns
-- **Auto-discovery**: Scans for `.git` directories and `.zessionizer` marker files
+- **Auto-discovery**: Scans for `.git` directories and `.portal` marker files
 - **Storage**: Automatic session synchronization and frecency updates
 
 [0.1.0]: https://github.com/obaranek/zessionizer/releases/tag/v0.1.0

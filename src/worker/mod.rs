@@ -12,5 +12,5 @@
 pub mod handler;
 pub mod messages;
 
-pub use handler::{read_snapshot, ZessionizerWorker};
+pub use handler::{read_snapshot, PortalWorker};
 pub use messages::{TraceContext, WorkerMessage, WorkerResponse};

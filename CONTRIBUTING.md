@@ -1,6 +1,6 @@
-# Contributing to Zessionizer
+# Contributing to Portal
 
-Thank you for your interest in contributing to Zessionizer!
+Thank you for your interest in contributing to Portal!
 
 ## Code of Conduct
 
@@ -16,7 +16,7 @@ Before creating bug reports, please check existing issues to avoid duplicates. W
 - **Steps to reproduce** the behavior
 - **Expected behavior** vs actual behavior
 - **Environment details**: Zellij version, OS, terminal emulator
-- **Relevant logs** from `~/.local/share/zellij/zessionizer/zessionizer-otlp.json`
+- **Relevant logs** from `~/.local/share/zellij/portal/portal-otlp.json`
 
 ### Suggesting Features
 
@@ -53,8 +53,8 @@ Feature requests are welcome! Please:
 
 ```bash
 # Clone your fork
-git clone https://github.com/YOUR_USERNAME/zessionizer.git
-cd zessionizer
+git clone https://github.com/YOUR_USERNAME/portal.git
+cd portal
 
 # Build the plugin
 make build

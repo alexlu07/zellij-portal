@@ -1,12 +1,12 @@
-//! Error types for the Zessionizer plugin.
+//! Error types for the Portal plugin.
 //!
-//! This module defines the centralized error type [`ZessionizerError`] and a type alias
+//! This module defines the centralized error type [`PortalError`] and a type alias
 //! [`Result`] for convenient error handling throughout the plugin. All errors are
 //! implemented using the `thiserror` crate for automatic `Error` trait implementation.
 
 use thiserror::Error;
 
-/// The main error type for Zessionizer plugin operations.
+/// The main error type for Portal plugin operations.
 ///
 /// This enum consolidates all error conditions that can occur during plugin execution,
 /// from storage operations to I/O failures and configuration issues. Most variants
@@ -15,19 +15,19 @@ use thiserror::Error;
 /// # Examples
 ///
 /// ```
-/// use crate::domain::ZessionizerError;
+/// use crate::domain::PortalError;
 ///
 /// // Explicit error construction
-/// fn validate_config() -> Result<(), ZessionizerError> {
-///     Err(ZessionizerError::Config("Missing required field".to_string()))
+/// fn validate_config() -> Result<(), PortalError> {
+///     Err(PortalError::Config("Missing required field".to_string()))
 /// }
 ///
-/// fn read_storage() -> Result<(), ZessionizerError> {
-///     Err(ZessionizerError::Storage("Failed to read file".to_string()))
+/// fn read_storage() -> Result<(), PortalError> {
+///     Err(PortalError::Storage("Failed to read file".to_string()))
 /// }
 /// ```
 #[derive(Debug, Error)]
-pub enum ZessionizerError {
+pub enum PortalError {
     /// Storage operation failed.
     ///
     /// Occurs when reading from or writing to the storage backend fails.
@@ -65,9 +65,9 @@ pub enum ZessionizerError {
     Config(String),
 }
 
-/// A specialized `Result` type for Zessionizer operations.
+/// A specialized `Result` type for Portal operations.
 ///
-/// This is a type alias for `std::result::Result<T, ZessionizerError>` that simplifies
+/// This is a type alias for `std::result::Result<T, PortalError>` that simplifies
 /// function signatures throughout the codebase.
 ///
 /// # Examples
@@ -76,8 +76,8 @@ pub enum ZessionizerError {
 /// use crate::domain::Result;
 ///
 /// fn process_project() -> Result<()> {
-///     // Function that may return ZessionizerError
+///     // Function that may return PortalError
 ///     Ok(())
 /// }
 /// ```
-pub type Result<T> = std::result::Result<T, ZessionizerError>;
+pub type Result<T> = std::result::Result<T, PortalError>;

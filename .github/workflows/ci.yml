@@ -78,5 +78,5 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: zessionizer-wasm
-          path: target/wasm32-wasip1/release/zessionizer.wasm
+          name: portal-wasm
+          path: target/wasm32-wasip1/release/portal.wasm

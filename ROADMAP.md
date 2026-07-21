@@ -25,7 +25,7 @@ in a nested bullet under the item.
     `default_layout` from config.kdl (incl. builtin layouts) — like a plain `zellij` launch
   - `layout` config option overrides it: a layout name (builtin or layout-dir) or a KDL
     file path, resolved server-side with `zellij --layout` semantics
-  - removed: per-project `.zessionizer.kdl` and the bundled single-pane fallback layout
+  - removed: per-project `.portal.kdl` and the bundled single-pane fallback layout
 - [x] Start-mode config
   - `start_mode "insert"` (default) / `"normal"` sets the editor mode at plugin launch
   - launch only: entering the picker via `n` still starts in insert; invalid values
@@ -162,7 +162,7 @@ in a nested bullet under the item.
 - Ctrl-n/Ctrl-p list-nav is shadowed by Zellij's default resize/move keybinds — rebind,
   document a keybind override, or drop them (j/k in normal mode works)
 - Stale fragmented storage dirs can be deleted: `~/Desktop/.local/share/zellij` and
-  `~/.local/share/zellij/zessionizer` (keep `~/.local/share/zellij/plugins`)
+  `~/.local/share/zellij/portal` (keep `~/.local/share/zellij/plugins`)
 
 ## Done
 

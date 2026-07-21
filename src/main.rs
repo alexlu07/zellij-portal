@@ -1,6 +1,6 @@
 //! Zellij plugin wrapper and entry point.
 //!
-//! This module provides the thin integration layer between the Zessionizer library
+//! This module provides the thin integration layer between the Portal library
 //! and the Zellij plugin system. It implements the `ZellijPlugin` and
 //! `ZellijWorker` traits to handle Zellij events and lifecycle.
 //!
@@ -18,7 +18,7 @@
 //! │          │ IPC          │
 //! │          ▼              │
 //! │  ┌──────────────────┐   │
-//! │  │ ZessionizerWorker│   │  ← Background processing
+//! │  │ PortalWorker│   │  ← Background processing
 //! │  │ (worker thread)  │   │  ← Storage operations
 //! │  └──────────────────┘   │
 //! └─────────────────────────┘
@@ -79,11 +79,11 @@ use std::path::PathBuf;
 use zellij_tile::prelude::*;
 use zellij_tile::shim::post_message_to;
 
-use zessionizer::worker::{WorkerMessage, WorkerResponse};
+use portal::worker::{WorkerMessage, WorkerResponse};
 // Only the cfg-gated `register_worker!` below needs the worker type itself.
 #[cfg(target_arch = "wasm32")]
-use zessionizer::worker::ZessionizerWorker;
-use zessionizer::{
+use portal::worker::PortalWorker;
+use portal::{
     handle_event,
     infrastructure::{expand_to_host_path, from_host_path},
     Action, Config, Event, KeyCode, KeyPress, RenameOutcome,
@@ -97,13 +97,13 @@ use zessionizer::{
 #[cfg(target_arch = "wasm32")]
 register_plugin!(State);
 #[cfg(target_arch = "wasm32")]
-register_worker!(ZessionizerWorker, zessionizer_worker, ZESSIONIZER_WORKER);
+register_worker!(PortalWorker, portal_worker, PORTAL_WORKER);
 
 /// Native builds exist only to typecheck and to carry the e2e test suite; the
 /// plugin itself runs as wasm inside Zellij.
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    eprintln!("zessionizer is a Zellij plugin; build it for wasm32-wasip1 (`make build`)");
+    eprintln!("portal is a Zellij plugin; build it for wasm32-wasip1 (`make build`)");
 }
 
 /// Plugin state wrapper.
@@ -112,7 +112,7 @@ fn main() {
 /// communication and scan tracking.
 struct State {
     /// Core application state from library layer.
-    app: zessionizer::app::AppState,
+    app: portal::app::AppState,
 
     /// Worker thread identifier for IPC messaging.
     worker_name: String,
@@ -137,7 +137,7 @@ struct State {
     /// Read from the `HOME` environment variable at plugin load -- Zellij's
     /// WASI context inherits the server's env. NOT `initial_cwd`: that is the
     /// per-session server's start directory (a project dir for sessions
-    /// zessionizer creates), which made every `~` expansion -- session cwds,
+    /// portal creates), which made every `~` expansion -- session cwds,
     /// scan roots -- silently wrong outside home-started sessions.
     host_home: PathBuf,
 
@@ -161,8 +161,8 @@ impl Default for State {
     fn default() -> Self {
         let default_config = Config::default();
         Self {
-            app: zessionizer::initialize(&default_config),
-            worker_name: "zessionizer".to_string(),
+            app: portal::initialize(&default_config),
+            worker_name: "portal".to_string(),
             scan_paths: Vec::new(),
             scan_depth: 4,
             layout: None,
@@ -201,19 +201,19 @@ impl ZellijPlugin for State {
     /// - `RunCommandResult`: `find` command output
     fn load(&mut self, configuration: BTreeMap<String, String>) {
         let config = Config::from_zellij(&configuration);
-        zessionizer::observability::init_tracing(&config);
+        portal::observability::init_tracing(&config);
 
         let span = tracing::debug_span!("plugin_load");
         let _guard = span.entered();
 
         tracing::debug!("plugin loading started");
         tracing::debug!(scan_paths = ?config.scan_paths, "parsed configuration");
-        self.app = zessionizer::initialize(&config);
+        self.app = portal::initialize(&config);
         tracing::debug!("app state initialized");
 
         // A parseable `theme_override` pins the theme; otherwise it follows
         // the live zellij theme via ModeUpdate events.
-        if let Some(theme) = zessionizer::override_theme(&config) {
+        if let Some(theme) = portal::override_theme(&config) {
             self.app.theme = theme;
             self.theme_overridden = true;
         }
@@ -306,7 +306,7 @@ impl ZellijPlugin for State {
                 if self.theme_overridden {
                     return false;
                 }
-                let mut theme = zessionizer::Theme::from_styling(&mode_info.style.colors);
+                let mut theme = portal::Theme::from_styling(&mode_info.style.colors);
                 // Re-applied against the *new* styling so `decl.field`
                 // references follow the theme switch too.
                 theme.apply_overrides(&self.color_overrides, &mode_info.style.colors);
@@ -413,7 +413,7 @@ impl ZellijPlugin for State {
     /// * `rows` - Terminal height in rows
     /// * `cols` - Terminal width in columns
     fn render(&mut self, rows: usize, cols: usize) {
-        zessionizer::ui::render(&self.app, rows, cols);
+        portal::ui::render(&self.app, rows, cols);
     }
 }
 
@@ -512,7 +512,7 @@ impl State {
                 // raw old name -- and delay the rename itself. Reading here
                 // makes the first frame and the rename check below correct
                 // immediately.
-                match zessionizer::worker::read_snapshot() {
+                match portal::worker::read_snapshot() {
                     Ok((projects, sessions)) => {
                         self.dispatch(&Event::WorkerResponse(projects));
                         self.dispatch(&Event::WorkerResponse(sessions));
@@ -912,7 +912,7 @@ impl State {
                         "--plugin",
                         "zellij:session-manager",
                         "--name",
-                        "zessionizer-flush",
+                        "portal-flush",
                         "--",
                         "flush",
                     ],

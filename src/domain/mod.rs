@@ -1,4 +1,4 @@
-//! Domain layer for the Zessionizer plugin.
+//! Domain layer for the Portal plugin.
 //!
 //! This module contains the core domain types and business logic for the plugin,
 //! independent of Zellij-specific APIs or infrastructure concerns. It follows
@@ -13,7 +13,7 @@
 //! # Examples
 //!
 //! ```
-//! use zessionizer::domain::{Project, Result};
+//! use portal::domain::{Project, Result};
 //!
 //! fn create_project() -> Result<Project> {
 //!     Ok(Project::new(
@@ -27,7 +27,7 @@ pub mod error;
 pub mod naming;
 pub mod project;
 
-pub use error::{Result, ZessionizerError};
+pub use error::{PortalError, Result};
 pub use naming::{
     is_managed, managed_target, to_display_name, to_real_session_name, SESSION_NAME_SEP,
 };

@@ -1,6 +1,12 @@
 MIT License
 
+Copyright (c) 2026 Alex Lu
 Copyright (c) 2025 Omar Baranek
+
+This project began as a fork of zessionizer (https://github.com/obaranek/zessionizer)
+by Omar Baranek and has since been substantially rewritten. Portions of the
+original work remain, and the original copyright notice is retained above as
+required by the MIT license.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

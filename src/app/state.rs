@@ -457,7 +457,7 @@ impl AppState {
     /// Builds the Sessions-screen row list from the live Zellij sessions.
     ///
     /// Sessions are first-class here: every active session is listed (including
-    /// orphans started outside zessionizer), independent of which directories
+    /// orphans started outside portal), independent of which directories
     /// were discovered. Each row keeps the real session name in `name` (for
     /// switch/kill) and carries a path-disambiguated `display_name` for
     /// rendering and searching. The current session is pinned at the front and

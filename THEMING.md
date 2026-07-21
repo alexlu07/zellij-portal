@@ -1,6 +1,6 @@
 # Theming Guide
 
-Zessionizer has no theme format of its own. Every color is resolved from
+Portal has no theme format of its own. Every color is resolved from
 Zellij's theme structure — the same `text_unselected { ... }` /
 `ribbon_selected { ... }` style declarations that Zellij's built-in UI uses.
 
@@ -30,7 +30,7 @@ individual elements on top of it.
      * current-session   ~/Desktop/x           ← * marker: current_marker; path: row_path
     ─────────────────────────────────          ← separator
      dotfiles            ~/Projects/config     ← selected: row_selected_fg on row_selected_bg
-     zessionizer         ~/Projects/zess…      ← row_text; fuzzy-match chars:
+     portal         ~/Projects/zess…      ← row_text; fuzzy-match chars:
                                                   match_fg on match_bg
    ─────────────────────────────────────       ← plugin_border
     ? help                                     ← footer_text (+ ANSI dim)
@@ -84,7 +84,7 @@ The `colors` block sets any element from the table above to one of three
 things:
 
 ```kdl
-plugin location="file:~/.local/share/zellij/plugins/zessionizer.wasm" {
+plugin location="file:~/.local/share/zellij/plugins/portal.wasm" {
     colors {
         // a custom name you define (anything that is not an element name)
         my_accent      "#f5c2e7"
@@ -139,7 +139,7 @@ back to **Zellij's built-in default theme** (not your active theme — an
 override is all-or-nothing per declaration block).
 
 ```kdl
-plugin location="file:~/.local/share/zellij/plugins/zessionizer.wasm" {
+plugin location="file:~/.local/share/zellij/plugins/portal.wasm" {
     // ...other options...
     theme_override {
         text_unselected {
@@ -199,7 +199,7 @@ you include; `background` is optional.)
 Shorter, if the coarser mapping in the table's last column is enough:
 
 ```kdl
-plugin location="file:~/.local/share/zellij/plugins/zessionizer.wasm" {
+plugin location="file:~/.local/share/zellij/plugins/portal.wasm" {
     // ...other options...
     theme_override {
         fg "#cdd6f4"
