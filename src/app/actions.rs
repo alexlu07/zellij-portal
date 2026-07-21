@@ -124,4 +124,21 @@ pub enum Action {
         /// Current name of the session whose server cache to flush.
         session: String,
     },
+
+    /// Asks the Zellij CLI for the authoritative list of live session names.
+    ///
+    /// `zellij list-sessions` reads the socket directory -- the filesystem
+    /// state that *defines* which sessions exist -- rather than a server's
+    /// in-memory `peer_sessions_cache`, which is per-server gossip and goes
+    /// stale for seconds after a rename or kill elsewhere on the host.
+    /// Measured against zellij 0.44.3: renames show up in the listing within
+    /// 18ms with no transitional state, while the cache served the old name
+    /// for ~1s (and served *both* names at once, which is what produced
+    /// phantom rows). Killed and naturally-exited sessions are both absent,
+    /// so no resurrectable-session filtering is needed.
+    ///
+    /// The listing carries names only; which one is the current session is a
+    /// question only the plugin API can answer, so the result is combined with
+    /// `get_session_list()` at the point the event is built.
+    ListSessions,
 }

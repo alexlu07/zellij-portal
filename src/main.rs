@@ -321,12 +321,25 @@ impl ZellijPlugin for State {
                         }
                         return false;
                     }
+                    Some("list") => {
+                        if let Some(event) = Self::map_cli_session_list_event(exit_code, &stdout) {
+                            event
+                        } else {
+                            let error = String::from_utf8_lossy(&stderr);
+                            tracing::warn!(exit_code = ?exit_code, error = %error, "authoritative session listing failed; keeping previous list");
+                            return false;
+                        }
+                    }
                     _ => self.map_command_result_event(exit_code, stdout, stderr),
                 }
             }
-            zellij_tile::prelude::Event::SessionUpdate(session_infos, _resurrectable_sessions) => {
-                // Subscription-emitted: possibly partial (non-authoritative).
-                Self::map_session_update_event(&session_infos, false)
+            zellij_tile::prelude::Event::SessionUpdate(..) => {
+                // Names now come from the authoritative listing (see
+                // `Action::ListSessions`), so this event's payload is ignored:
+                // it is served from the emitting server's `peer_sessions_cache`
+                // and can report a renamed session under *both* its old and new
+                // name at once, which is what put phantom rows on screen.
+                return false;
             }
             zellij_tile::prelude::Event::Timer(_) => {
                 set_timeout(Self::SESSION_REFRESH_INTERVAL_SECS);
@@ -334,13 +347,10 @@ impl ZellijPlugin for State {
                 // on the "loading" frame past the first refresh tick.
                 self.app.projects_loaded = true;
                 self.app.sessions_loaded = true;
-                match get_session_list() {
-                    Ok(snapshot) => Self::map_session_update_event(&snapshot.live_sessions, true),
-                    Err(e) => {
-                        tracing::debug!(error = %e, "get_session_list failed; skipping refresh");
-                        return false;
-                    }
-                }
+                // The listing is async; it arrives as a `RunCommandResult` and
+                // is routed back here by its `purpose` context.
+                self.execute_action(&Action::ListSessions);
+                return false;
             }
             zellij_tile::prelude::Event::FileSystemCreate(paths)
             | zellij_tile::prelude::Event::FileSystemUpdate(paths)
@@ -516,6 +526,10 @@ impl State {
                 // The handler reconciles names on every authoritative
                 // snapshot, so any needed escalation/de-escalation is issued
                 // as part of this dispatch.
+                // Authoritative names, but asynchronous (~20-30ms): issue it now
+                // so the first correct list lands as soon as possible.
+                self.execute_action(&Action::ListSessions);
+
                 match get_session_list() {
                     Ok(snapshot) => {
                         let event = Self::map_session_update_event(&snapshot.live_sessions, true);
@@ -662,6 +676,48 @@ impl State {
             current_session,
             authoritative,
         }
+    }
+
+    /// Maps the output of `zellij list-sessions -s -n` (see
+    /// [`Action::ListSessions`]) to an authoritative `Event::SessionUpdate`.
+    ///
+    /// Returns `None` when the CLI failed, so the caller keeps the previous
+    /// list rather than blanking it -- an empty parse of a failed run would
+    /// otherwise read as "every session died".
+    ///
+    /// The listing is names only. Which of them is *this* session is known
+    /// only to the plugin API, so `is_current_session` still comes from
+    /// [`get_session_list`]; its name is mapped into the authoritative set by
+    /// identity, since both describe the same live session.
+    fn map_cli_session_list_event(exit_code: Option<i32>, stdout: &[u8]) -> Option<Event> {
+        if exit_code != Some(0) {
+            return None;
+        }
+        let active_sessions: std::collections::HashSet<String> = String::from_utf8_lossy(stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(String::from)
+            .collect();
+
+        let current_session = get_session_list().ok().and_then(|snapshot| {
+            snapshot
+                .live_sessions
+                .iter()
+                .find(|s| s.is_current_session)
+                .map(|s| s.name.clone())
+        });
+
+        tracing::debug!(
+            session_count = active_sessions.len(),
+            current_session = ?current_session,
+            "authoritative session listing"
+        );
+        Some(Event::SessionUpdate {
+            active_sessions,
+            current_session,
+            authoritative: true,
+        })
     }
 
     /// Polling interval for the session list refresh timer.
@@ -818,6 +874,13 @@ impl State {
                     &["zellij", "--session", old, "action", "rename-session", new],
                     context,
                 );
+            }
+            Action::ListSessions => {
+                // Authoritative name source; see the action's doc. The result
+                // comes back as `RunCommandResult` and is routed by `purpose`.
+                let context: BTreeMap<String, String> =
+                    [("purpose".to_string(), "list".to_string())].into();
+                run_command(&["zellij", "list-sessions", "-s", "-n"], context);
             }
             Action::FlushSessionCache { ref session } => {
                 // Launch the builtin session-manager headlessly in the target
