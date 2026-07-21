@@ -14,7 +14,8 @@
 //!
 //! # Features
 //!
-//! - **File-Based Export**: Traces written to `~/.local/share/zellij/portal/portal-otlp.json`
+//! - **File-Based Export**: Traces written to `portal-otlp.json` in the plugin's
+//!   `/cache` mount (`<zellij cache dir>/<plugin-url>/plugin_cache/`)
 //! - **Automatic Rotation**: Files rotate at 10MB with 3-backup retention
 //! - **OTLP Format**: Standard OpenTelemetry Protocol JSON format
 //! - **Resource Metadata**: Includes service name and environment info

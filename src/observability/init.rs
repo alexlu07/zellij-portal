@@ -31,11 +31,13 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 ///
 /// # File Location
 ///
-/// Traces are written to: `~/.local/share/zellij/portal/portal-otlp.json`
+/// Traces are written to `portal-otlp.json` in the plugin's data directory
+/// ([`paths::get_data_dir`](crate::infrastructure::paths::get_data_dir)), which
+/// is the `/cache` sandbox mount -- on the host,
+/// `<zellij cache dir>/<plugin-url>/plugin_cache/`.
 ///
-/// The plugin uses `/data/portal-otlp.json` in Zellij's sandbox environment,
-/// which typically maps to the path above when Zellij is started from the user's
-/// home directory.
+/// `/cache` is used rather than `/data` or `/host` because it is the only mount
+/// that is stable across sessions and instances; see `paths` for why.
 ///
 /// # Initialization Behavior
 ///
