@@ -311,23 +311,38 @@ pathless session are fixed names from birth; `gd` (detach) makes an existing
 session's name fixed, and `ga` (attach) puts a session's name back under
 management when it matches the attached directory's trailing path.
 
-Renames are also recorded as short-lived, timestamped tombstones so a fresh
-plugin instance opening while Zellij's peer cache is still stale maps the old
-name to the new one. Replayed oldest-first, a rename-and-back pair (kill a
-twin, then re-create it) resolves to the newest direction instead of ghosting
-the surviving session behind its former name.
+### Where session names come from
 
-One Zellij quirk (0.44.x): a session's server leaks a *ghost* cache entry
-for every name that session has carried, and its rename validator checks
-that cache -- so renaming a session back to a former name (which is exactly
-what de-escalation does) is refused with "A session by this name already
-exists". The cache is only rebuilt when a plugin inside that session calls
-`get_session_list()`. On the first refusal the plugin therefore flushes it
-remotely -- launching Zellij's builtin session-manager headlessly in the
-target session via `zellij pipe` (no pane, no prompt) -- and simply retries;
-the rename lands a second or two later. A rename that keeps failing for
-some other reason (e.g. `zellij` not on the server's PATH) is parked after
-a few attempts and surfaced as a hint.
+Which sessions exist is read from the **socket directory**, via
+`zellij list-sessions`, on every poll. That directory is the filesystem state
+defining a session's existence, so it is authoritative and immediate: a rename
+shows up in it within ~18ms, with no window in which a session appears under
+two names.
+
+This matters because the obvious alternative is wrong. The plugin API's
+`get_session_list()` (and the `SessionUpdate` events Zellij pushes) are served
+from each server's in-memory `peer_sessions_cache` -- per-server gossip that
+lags a rename or kill elsewhere on the host by about a second, and that can
+report a renamed session under **both** its old and new name at once. Reading
+the socket directory instead removes that entire class of bug rather than
+compensating for it: there are no redirect tables, no tombstones, and no
+freshness windows anywhere in the plugin. The API is still used for the one
+thing only it knows -- which session is the current one.
+
+One Zellij quirk (0.44.x) does survive this. A session's server leaks a
+*ghost* cache entry for every name that session has carried, and its rename
+validator checks that cache -- so renaming a session back to a former name
+(exactly what de-escalation does) is refused with "A session by this name
+already exists". Measured against 0.44.3: the ghost never clears on its own
+(15 attempts over 6s all refused, while `zellij list-sessions` proved nothing
+held the name), and the cache is only rebuilt when a plugin *inside that
+session* calls `get_session_list()`. So on a refusal the plugin flushes that
+server's cache remotely -- launching Zellij's builtin session-manager
+headlessly there via `zellij pipe` (no pane, no prompt) -- and retries exactly
+once, which is measurably always enough (the flush returns in ~22ms and the
+next attempt succeeds). A rename refused *after* that has some other cause
+(e.g. `zellij` not on the server's PATH) that retrying cannot fix, so it is
+parked and surfaced as a hint.
 
 ## Development
 

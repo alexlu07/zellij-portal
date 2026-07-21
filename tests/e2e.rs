@@ -359,6 +359,17 @@ keybinds {{
         std::fs::write(layouts.join(format!("{name}.kdl")), kdl).unwrap();
     }
 
+    /// Switches to an already-running session from the Sessions screen:
+    /// filter to it, Enter, then wait until the client lands there.
+    fn switch_to(&self, window: &str, session: &str, query: &str) {
+        self.text(window, query);
+        self.wait_until(window, &format!("row {session}"), |c| {
+            row_names(c).iter().any(|r| r == session)
+        });
+        self.key(window, "Enter");
+        self.wait_attached(window, session);
+    }
+
     /// Replaces the rename prompt's pre-filled text: Esc to normal, `cc` to
     /// change the whole line, then the new name.
     fn retype_rename(&self, window: &str, new_name: &str) {
@@ -1109,5 +1120,80 @@ fn start_mode_normal_opens_in_normal_mode() {
     assert!(
         !cap.contains("> j"),
         "`j` was inserted into the query -- plugin opened in insert mode:\n{cap}"
+    );
+}
+
+/// The reported break sequence, run *at speed*: create two sessions through
+/// the picker, bouncing back to the first session each time (so every server's
+/// peer cache is warm and holds names for all three), then rename one session
+/// and switch to another immediately.
+///
+/// The renamed session's server publishes the new name while the other
+/// servers' caches still carry the old one, so an instance opening inside that
+/// window used to list BOTH -- a phantom row that cleared about a second
+/// later. The timing here is deliberately tight: with generous pauses between
+/// the steps the caches converge on their own and the bug hides, which is why
+/// it read as intermittent when reported.
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn fast_rename_then_switch_lists_no_phantom_row() {
+    let w = World::new("fastphantom");
+    w.spawn("w1", "alpha");
+
+    // Two more sessions, returning to alpha after each so all three servers
+    // have seen (and cached) every name.
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "solo", "solo");
+    w.open_plugin("w1");
+    w.switch_to("w1", "alpha", "alpha");
+
+    w.open_plugin("w1");
+    w.create_from_picker("w1", "robocup austin", "austinvilla-system");
+    w.open_plugin("w1");
+    w.switch_to("w1", "alpha", "alpha");
+
+    // Rename `solo` -> `bb` from alpha. `bb` is not a path tail, so it is a
+    // fixed name the reconciler will not touch afterwards.
+    w.open_plugin("w1");
+    w.text("w1", "solo");
+    w.wait_until("w1", "solo row", |c| {
+        row_names(c).iter().any(|r| r == "solo")
+    });
+    w.key("w1", "Escape");
+    w.key("w1", "g");
+    w.key("w1", "r");
+    w.retype_rename("w1", "bb");
+    w.key("w1", "Enter");
+    w.wait_sessions("w1", "solo renamed to bb", |names| {
+        names.iter().any(|n| n == "bb") && !names.iter().any(|n| n == "solo")
+    });
+
+    // Leave for austinvilla-system straight away -- no settle, so the other
+    // servers' caches are still carrying `solo`.
+    for _ in 0..8 {
+        w.key("w1", "BSpace");
+    }
+    w.text("w1", "austinvilla");
+    w.key("w1", "Enter");
+    // Deliberately short: long enough to land in the session, short enough
+    // that a stale peer cache would still be serving the old name.
+    sleep(Duration::from_millis(1200));
+
+    w.open_plugin("w1");
+    let cap = w.capture("w1");
+    let names = row_names(&cap);
+    assert!(
+        !names.iter().any(|n| n == "solo"),
+        "phantom row for the pre-rename name: {names:?}\n{cap}"
+    );
+    assert_eq!(
+        names.len(),
+        3,
+        "expected exactly alpha, bb and the current session: {names:?}\n{cap}"
+    );
+    // The pinned first row is the session we actually switched into.
+    assert_eq!(
+        names[0], "austinvilla-system",
+        "not attached to the expected session: {names:?}\n{cap}"
     );
 }

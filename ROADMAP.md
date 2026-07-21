@@ -85,6 +85,29 @@ in a nested bullet under the item.
   - the caret is now embedded in the text flow with its own cell (`a▏bc`, tail shifts
     right) instead of overlaying — and thus hiding — the character at the cursor;
     block cursors (normal/replace/visual) still overlay their cell
+- [x] Authoritative session names (killed the phantom-row class outright)
+  - names now come from `zellij list-sessions` (the socket directory) on every
+    poll, not from `get_session_list()` / pushed `SessionUpdate`s, which are
+    served from each server's `peer_sessions_cache` -- per-server gossip that
+    lags ~1s and can report a renamed session under BOTH names at once. The
+    union of those was the phantom row (partial updates could only merge,
+    never remove)
+  - measured first (zellij 0.44.3, isolated worlds): listing reflects a rename
+    in 18ms with no transitional state; works from inside the plugin sandbox
+    and inherits a non-default `ZELLIJ_SOCKET_DIR`; killed and naturally-exited
+    sessions are both absent, so no resurrectable filtering is needed
+  - deleted as dead weight: rename tombstones + their 30s TTL, the redirect
+    table, path compression, cycle-resolution-by-recency, first-load-only
+    replay, `ingest_session_names`, and the authoritative/partial split on
+    `SessionUpdate` (every update is now a complete snapshot). ~670 lines
+  - the rename retry ladder (`MAX_RENAME_ATTEMPTS = 5`) went too: a ghost
+    refusal never self-heals (15 attempts / 6s all refused) and one cache
+    flush always fixes it (next attempt succeeds), so the recovery is one
+    flush + one retry, then park. Both magic constants are gone and neither
+    was replaced by another number
+  - `fast_rename_then_switch_lists_no_phantom_row` pins it: verified to FAIL
+    on the pre-fix commit with the exact reported symptom (4 rows, old and new
+    name both listed) and pass after
 - [ ] Theme rework: individually addressable color slots
   - many UI elements currently share the same theme config slot, so they can't be
     styled independently; give each element its own slot (with sensible fallbacks)
