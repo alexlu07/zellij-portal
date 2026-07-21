@@ -134,6 +134,7 @@ keybinds {
 | `scan_depth`   | String | `"4"`                 | Maximum directory depth for scanning (1-10 recommended) |
 | `cwd`          | String | -                     | Full path of working directory for the plugin. Ex: `/Users/johndoe` |
 | `layout`       | String | -                     | Layout for sessions the plugin creates: a Zellij layout name (builtin like `"compact"`, or a `.kdl` in your layout dir) or a path to a KDL file. Unset = your Zellij `default_layout`, exactly like a plain `zellij` launch |
+| `colors`       | KDL block | -                  | Per-element color overrides (see below) |
 | `theme_override` | KDL block | -                 | Theme body in Zellij's native theme format, pinning the plugin's colors (see below) |
 | `theme`        | String | -                     | Which theme to use when `theme_override` is a string defining several themes |
 | `start_mode`   | String | `"insert"`            | Editor mode the search bar starts in at launch: `"insert"` (type to filter immediately) or `"normal"` (`j`/`k` navigation ready) |
@@ -166,6 +167,64 @@ plugin location="..." {
     }
 }
 ```
+
+#### Per-element colors
+
+`theme_override` swaps the whole palette. To restyle *one* thing, use the
+`colors` block: every element the plugin draws has its own name, and each is
+independently settable.
+
+```kdl
+plugin location="..." {
+    colors {
+        // define your own names (anything that isn't an element name)
+        my_accent      "#f5c2e7"
+
+        // element -> custom name
+        mode_name_bg   "my_accent"
+        help_key       "my_accent"
+
+        // element -> live theme reference: keeps following theme switches
+        help_border    "list_selected.background"
+        row_path       "text_unselected.emphasis_3"
+
+        // element -> literal: #rrggbb, #rgb, or a 0-255 palette index
+        current_marker "#ff8800"
+        separator      212
+    }
+}
+```
+
+A value is resolved as a **theme reference** if it looks like
+`declaration.field` — any of Zellij's own style declarations
+(`text_unselected`, `text_selected`, `list_unselected`, `list_selected`,
+`table_title`, `table_cell_unselected`, `table_cell_selected`,
+`ribbon_unselected`, `ribbon_selected`, `frame_unselected`, `frame_selected`,
+`frame_highlight`, `exit_code_success`, `exit_code_error`) paired with `base`,
+`background`, or `emphasis_0`–`emphasis_3`. These are re-resolved on every
+theme change, so a referenced element still follows your Zellij theme.
+Otherwise a leading `#` or a bare `0`-`255` is a literal, and anything else
+names a custom color defined elsewhere in the block. Custom definitions must
+hold a literal or a reference — they cannot point at other custom names.
+
+Unset elements keep their default, derived from the active theme, so a block
+only needs the elements you actually want to change. A key that matches no
+element name defines a custom color; if nothing references it, that is logged
+as a likely typo.
+
+Element names:
+
+| Group | Names |
+|-------|-------|
+| Chrome | `plugin_border`, `separator`, `title` |
+| Search bar | `search_border`, `search_prompt`, `search_text` |
+| Mode badge | `mode_badge_fg`, `mode_normal_bg`, `mode_insert_bg`, `mode_visual_bg`, `mode_replace_bg`, `mode_name_bg` |
+| Rows | `row_text`, `row_path`, `row_selected_fg`, `row_selected_bg`, `match_fg`, `match_bg`, `current_marker` |
+| Footer / empty | `footer_text`, `empty_text`, `empty_hint` |
+| Help overlay | `help_border`, `help_key`, `help_text`, `help_note` |
+
+Both blocks can be combined: `theme_override` decides the base palette and
+`colors` adjusts individual elements on top of it.
 
 A string value holding a full `themes { name { ... } }` document also works
 (set `theme "name"` to pick one when it defines several). The override must

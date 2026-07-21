@@ -108,9 +108,23 @@ in a nested bullet under the item.
   - `fast_rename_then_switch_lists_no_phantom_row` pins it: verified to FAIL
     on the pre-fix commit with the exact reported symptom (4 rows, old and new
     name both listed) and pass after
-- [ ] Theme rework: individually addressable color slots
-  - many UI elements currently share the same theme config slot, so they can't be
-    styled independently; give each element its own slot (with sensible fallbacks)
+- [x] Theme rework: individually addressable color slots
+  - two kinds of collision existed: *derivation* (separate slots computing the
+    same source -- `text.emphasis_0` fed three) and *usage* (one slot painting
+    unrelated elements -- `search_bar_border` drew both the search box and the
+    whole help overlay). 18 slots collapsed onto ~8 values
+  - now 26 fields, one per element the renderer makes a color decision about;
+    sharing a source is a default, sharing a field is what made elements
+    inseparable. Appearance unchanged until something is configured
+  - `colors` config block sets any element to a live theme reference
+    (`list_selected.background`, re-resolved on theme switches), a literal
+    (`#rrggbb`/`#rgb`/`0`-`255`), or a custom name defined in the same block.
+    Custom definitions can't chain, which removes cycle detection entirely
+  - zellij *does* accept unknown fields and multiple themes in its own config
+    (measured), but the plugin only ever receives the resolved active
+    `Styling` -- so `theme_N.decl.custom` would require reading and parsing
+    zellij's config files. Parked: custom names in the plugin's own block
+    cover the same need without that dependency
 - [ ] Fix git history
 - [ ] Faster initial session loading
   - ~1s of inaccurate data after open: startup `get_session_list()` returns partial data while

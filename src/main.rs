@@ -151,6 +151,10 @@ struct State {
     /// Whether `Config::theme_override` pinned the theme, in which case
     /// `ModeUpdate` theme changes are ignored.
     theme_overridden: bool,
+
+    /// Per-element color overrides (`Config::colors`), re-applied on top of
+    /// every theme the plugin adopts.
+    color_overrides: BTreeMap<String, String>,
 }
 
 impl Default for State {
@@ -165,6 +169,7 @@ impl Default for State {
             host_home: PathBuf::from("/"),
             hide_floating_panes: false,
             theme_overridden: false,
+            color_overrides: BTreeMap::new(),
         }
     }
 }
@@ -211,6 +216,15 @@ impl ZellijPlugin for State {
         if let Some(theme) = zessionizer::override_theme(&config) {
             self.app.theme = theme;
             self.theme_overridden = true;
+        }
+        // Per-element overrides layer on top of whichever theme won, and are
+        // re-applied after every live theme change (see `ModeUpdate`).
+        self.color_overrides = config.colors.clone();
+        if !self.color_overrides.is_empty() {
+            let styling = Styling::default();
+            self.app
+                .theme
+                .apply_overrides(&self.color_overrides, &styling);
         }
 
         tracing::debug!("requesting permissions");
@@ -292,7 +306,10 @@ impl ZellijPlugin for State {
                 if self.theme_overridden {
                     return false;
                 }
-                let theme = zessionizer::Theme::from_styling(&mode_info.style.colors);
+                let mut theme = zessionizer::Theme::from_styling(&mode_info.style.colors);
+                // Re-applied against the *new* styling so `decl.field`
+                // references follow the theme switch too.
+                theme.apply_overrides(&self.color_overrides, &mode_info.style.colors);
                 let changed = self.app.theme != theme;
                 self.app.theme = theme;
                 return changed;

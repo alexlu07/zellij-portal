@@ -242,6 +242,14 @@ pub struct Config {
     /// arbitrary host files.
     pub theme_override: Option<String>,
 
+    /// Per-element color overrides from the `colors` config block.
+    ///
+    /// Element name -> value, where a value is a `decl.field` reference into
+    /// the live Zellij theme, a `#rrggbb`/`#rgb`/`0`-`255` literal, or the
+    /// name of a custom color defined by another entry. See
+    /// [`Theme::apply_overrides`]. Empty when unset.
+    pub colors: std::collections::BTreeMap<String, String>,
+
     /// Which theme to pick when [`theme_override`](Self::theme_override)
     /// defines more than one. Unnecessary when it defines exactly one.
     pub theme_name: Option<String>,
@@ -297,6 +305,7 @@ impl Default for Config {
             scan_paths: vec!["~/Projects".to_string()],
             scan_depth: 4,
             theme_override: None,
+            colors: std::collections::BTreeMap::new(),
             theme_name: None,
             trace_level: None,
             layout: None,
@@ -361,6 +370,10 @@ impl Config {
         Self {
             scan_paths,
             scan_depth,
+            colors: config
+                .get("colors")
+                .map(|raw| parse_colors_block(raw))
+                .unwrap_or_default(),
             theme_override: config
                 .get("theme_override")
                 .map(|s| s.trim().to_string())
@@ -439,6 +452,34 @@ pub fn initialize(config: &Config) -> AppState {
     state
 }
 
+/// Parses the stringified `colors` config block into element -> value pairs.
+///
+/// Zellij hands a nested config entry's children over as text, so this sees
+/// KDL-ish lines like `help_border "frame_selected.base"`. Entries may be
+/// newline- or `;`-separated; `//` comments and blanks are skipped. Values may
+/// be quoted or bare. Malformed lines are dropped with a log rather than
+/// failing the whole block -- one bad line should not discard a theme.
+fn parse_colors_block(raw: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for entry in raw.split(['\n', ';']) {
+        let entry = entry.trim();
+        if entry.is_empty() || entry.starts_with("//") {
+            continue;
+        }
+        let Some((key, value)) = entry.split_once(char::is_whitespace) else {
+            tracing::warn!(entry = %entry, "colors: entry has no value");
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim();
+        if value.is_empty() {
+            tracing::warn!(entry = %entry, "colors: empty value");
+            continue;
+        }
+        out.insert(key.trim().trim_matches('"').to_string(), value.to_string());
+    }
+    out
+}
+
 /// Resolves [`Config::theme_override`] into a [`Theme`], if one is set and
 /// parses.
 ///
@@ -498,6 +539,28 @@ mod config_tests {
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         Config::from_zellij(&map)
+    }
+
+    #[test]
+    fn colors_block_parses_entries_comments_and_separators() {
+        // Zellij hands the block's children over as text; entries may be
+        // newline- or `;`-separated, quoted or bare.
+        let raw =
+            "// accent\nmy_accent \"#abcdef\"\nhelp_border \"frame_selected.base\"; title 212\n\n";
+        let cfg = config(&[("colors", raw)]);
+        assert_eq!(cfg.colors.get("my_accent").unwrap(), "#abcdef");
+        assert_eq!(
+            cfg.colors.get("help_border").unwrap(),
+            "frame_selected.base"
+        );
+        assert_eq!(cfg.colors.get("title").unwrap(), "212");
+        assert_eq!(cfg.colors.len(), 3, "comment/blank lines must be skipped");
+    }
+
+    #[test]
+    fn colors_block_is_empty_when_unset() {
+        assert!(Config::default().colors.is_empty());
+        assert!(config(&[]).colors.is_empty());
     }
 
     #[test]
