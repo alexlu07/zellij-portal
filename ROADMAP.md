@@ -125,7 +125,20 @@ in a nested bullet under the item.
     `Styling` -- so `theme_N.decl.custom` would require reading and parsing
     zellij's config files. Parked: custom names in the plugin's own block
     cover the same need without that dependency
-- [ ] Fix git history
+- [x] Fix git history
+  - audited first: the commits were already clean (32 commits, linear, zero merges,
+    one author, no AI trailers, no large blobs) -- the mess was branch topology.
+    `main` sat stale at upstream's squash while all the work hung off
+    `b4-rename-floating`, a name that stopped describing its contents ~25 commits
+    earlier, with `b1-telescope-editor`/`b2-discovery-picker` as dead labels mid-line
+  - fast-forwarded `main` onto the work and deleted the three stale labels (`-d`,
+    the merged-only form, so it double-checked nothing was orphaned). No rebase,
+    no rewriting, every message and commit boundary preserved
+  - deliberately NOT squashed: ~3.1k lines were built and later deleted, nearly all
+    of it the tombstone subsystem (44fec8d -> 62239c4 -> c2cf678, deleted by
+    dbd06af/4a057fa). Those deletion commits carry the reasoning for why the
+    TTL-and-retry approach was wrong -- squashing yields a history where tombstones
+    never existed, which reads cleaner and teaches nothing
 - [ ] Faster initial session loading
   - ~1s of inaccurate data after open: startup `get_session_list()` returns partial data while
     zellij's peer cache is cold; first accurate snapshot arrives at the 1s Timer poll
