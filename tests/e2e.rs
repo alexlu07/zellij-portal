@@ -194,6 +194,14 @@ keybinds {{
         // Give the switch a beat so the probe lands in the new session's
         // shell, not the one being left.
         sleep(Duration::from_millis(800));
+        // Zellij 0.46 opens a desktop setup dialog on first run even when
+        // startup tips are disabled. Dismiss it before sending Enter.
+        if self.capture(window).contains("Welcome to Zellij!") {
+            self.key(window, "C-c");
+            self.wait_until(window, "desktop setup dismissed", |cap| {
+                !cap.contains("Welcome to Zellij!")
+            });
+        }
         self.text(window, &format!("echo ZSN{nonce}=$ZELLIJ_SESSION_NAME"));
         self.key(window, "Enter");
         let want = format!("ZSN{nonce}={zellij_session}");

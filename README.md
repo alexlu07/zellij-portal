@@ -37,7 +37,7 @@ their own.
 
 ## Requirements
 
-- Zellij 0.44 or later
+- Zellij 0.46.1 (the version this build targets)
 - Rust toolchain with the `wasm32-wasip1` target
 - Optional: [`fd`](https://github.com/sharkdp/fd) for directory scanning
   (falls back to `find`)
