@@ -123,6 +123,9 @@ struct State {
     /// Configured scan depth (for `find` command).
     scan_depth: u32,
 
+    scan_in_progress: bool,
+    scan_requested: bool,
+
     /// Layout for sessions the plugin creates: a Zellij layout name (builtin
     /// or from the user's layout dir) or a path to a KDL file. `None` means
     /// no layout is sent, so the Zellij server applies the user's configured
@@ -165,6 +168,8 @@ impl Default for State {
             worker_name: "portal".to_string(),
             scan_paths: Vec::new(),
             scan_depth: 4,
+            scan_in_progress: false,
+            scan_requested: false,
             layout: None,
             host_home: PathBuf::from("/"),
             hide_floating_panes: false,
@@ -272,9 +277,8 @@ impl ZellijPlugin for State {
     ///
     /// # Filesystem Scanning
     ///
-    /// Periodic `Timer` events trigger filesystem scans via `find` command to discover
-    /// Git repositories in configured scan paths. Results are sent to the worker
-    /// for batch insertion.
+    /// Filesystem changes queue a scan for the next timer tick. Results from all
+    /// configured roots are sent to the worker in a single batch.
     ///
     /// # Tracing
     ///
@@ -347,7 +351,11 @@ impl ZellijPlugin for State {
                             return false;
                         }
                     }
-                    _ => self.map_command_result_event(exit_code, stdout, stderr),
+                    Some("scan") => {
+                        self.scan_in_progress = false;
+                        self.map_command_result_event(exit_code, stdout, stderr)
+                    }
+                    _ => return false,
                 }
             }
             zellij_tile::prelude::Event::SessionUpdate(..) => {
@@ -367,6 +375,9 @@ impl ZellijPlugin for State {
                 // The listing is async; it arrives as a `RunCommandResult` and
                 // is routed back here by its `purpose` context.
                 self.execute_action(&Action::ListSessions);
+                if self.scan_requested {
+                    self.trigger_filesystem_scan();
+                }
                 return false;
             }
             zellij_tile::prelude::Event::FileSystemCreate(paths)
@@ -374,9 +385,9 @@ impl ZellijPlugin for State {
             | zellij_tile::prelude::Event::FileSystemDelete(paths) => {
                 tracing::debug!(
                     path_count = paths.len(),
-                    "filesystem change detected - triggering scan"
+                    "filesystem change detected - queuing scan"
                 );
-                self.trigger_filesystem_scan();
+                self.scan_requested = true;
                 return false;
             }
             zellij_tile::prelude::Event::PermissionRequestResult(permissions) => {
@@ -426,31 +437,49 @@ impl State {
     /// inside them) and falls back to `find` when `fd`/`fdfind` isn't on PATH.
     /// The whole thing is run through `sh -c` so the fd-or-find choice happens
     /// host-side in one command.
-    fn trigger_filesystem_scan(&self) {
+    fn trigger_filesystem_scan(&mut self) {
+        if self.scan_in_progress || self.scan_paths.is_empty() {
+            return;
+        }
+        self.scan_in_progress = true;
+        self.scan_requested = false;
         tracing::debug!("running directory scan (fd with find fallback)");
 
         let max_depth = self.scan_depth.to_string();
+        let roots: Vec<String> = self
+            .scan_paths
+            .iter()
+            .map(|path| {
+                expand_to_host_path(path, &self.host_home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
 
-        for scan_path in &self.scan_paths {
-            let host_path = expand_to_host_path(scan_path, &self.host_home);
-            let host_path_str = host_path.to_string_lossy();
-
-            tracing::debug!(scan_path = %scan_path, host_path = %host_path_str, "scanning path");
-
-            let quoted = shell_single_quote(&host_path_str);
-            let script = format!(
-                "if command -v fd >/dev/null 2>&1; then \
-                   fd --type d --absolute-path --max-depth {max_depth} . {quoted}; \
-                 elif command -v fdfind >/dev/null 2>&1; then \
-                   fdfind --type d --absolute-path --max-depth {max_depth} . {quoted}; \
-                 else \
-                   find {quoted} -maxdepth {max_depth} -type d \
-                     -not -path '*/.git/*' -not -path '*/node_modules/*'; \
-                 fi"
-            );
-
-            run_command(&["sh", "-c", &script], BTreeMap::new());
-        }
+        // Each root gets the full depth budget. Keep successful output when
+        // a different root is missing or inaccessible.
+        let script = r#"
+            depth=$1
+            shift
+            finder=
+            if command -v fd >/dev/null 2>&1; then
+                finder=fd
+            elif command -v fdfind >/dev/null 2>&1; then
+                finder=fdfind
+            fi
+            status=1
+            for root do
+                if [ -n "$finder" ]; then
+                    "$finder" --type d --absolute-path --max-depth "$depth" . "$root" && status=0
+                else
+                    find "$root" -maxdepth "$depth" -type d -not -path '*/.git/*' -not -path '*/node_modules/*' && status=0
+                fi
+            done
+            exit "$status"
+        "#;
+        let mut command = vec!["sh", "-c", script, "portal-scan", max_depth.as_str()];
+        command.extend(roots.iter().map(String::as_str));
+        run_command(&command, [("purpose".into(), "scan".into())].into());
     }
 
     /// Gets a string name for a Zellij event for logging purposes.
@@ -519,16 +548,9 @@ impl State {
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, "storage snapshot read failed; waiting on worker load");
+                        self.post_worker_message(&WorkerMessage::load_projects(false));
+                        self.post_worker_message(&WorkerMessage::load_sessions());
                     }
-                }
-
-                // The worker load still runs as reconciliation (and as the
-                // fallback when the snapshot read fails).
-                self.post_worker_message(&WorkerMessage::load_projects(false));
-                self.post_worker_message(&WorkerMessage::load_sessions());
-                if !self.scan_paths.is_empty() {
-                    tracing::debug!("triggering initial filesystem scan");
-                    self.trigger_filesystem_scan();
                 }
 
                 tracing::debug!("arming session refresh timer");
@@ -546,6 +568,7 @@ impl State {
                 // Authoritative names, but asynchronous (~20-30ms): issue it now
                 // so the first correct list lands as soon as possible.
                 self.execute_action(&Action::ListSessions);
+                self.trigger_filesystem_scan();
 
                 match get_session_list() {
                     Ok(snapshot) => {
@@ -653,6 +676,9 @@ impl State {
         tracing::debug!(exit_code = ?exit_code, "run command result event");
 
         if exit_code == Some(0) {
+            if !stderr.is_empty() {
+                tracing::debug!(error = %String::from_utf8_lossy(&stderr), "some directories could not be scanned");
+            }
             let output = String::from_utf8(stdout).unwrap_or_default();
             // `fd` appends a trailing slash to directory results; strip it so
             // stored paths are clean and dedup by path works.
@@ -925,13 +951,6 @@ impl State {
             }
         }
     }
-}
-
-/// Wraps `s` in single quotes for safe interpolation into a `sh -c` script,
-/// escaping any embedded single quotes (`'` -> `'\''`). Handles scan paths that
-/// contain spaces or shell metacharacters.
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Maps the configured `layout` value to Zellij's `LayoutInfo`.

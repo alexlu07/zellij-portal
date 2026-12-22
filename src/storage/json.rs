@@ -259,19 +259,20 @@ impl Storage for JsonStorage {
 
         for project in projects {
             if let Some(existing) = self.data.projects.get_mut(&project.path) {
-                existing.name.clone_from(&project.name);
-                existing.last_accessed = project.last_accessed;
-                existing.access_count = existing.access_count.max(project.access_count);
+                if existing.name != project.name {
+                    existing.name.clone_from(&project.name);
+                    self.dirty = true;
+                }
                 added.push(existing.clone());
             } else {
                 self.data
                     .projects
                     .insert(project.path.clone(), project.clone());
+                self.dirty = true;
                 added.push(project.clone());
             }
         }
 
-        self.dirty = true;
         self.save_to_file()?;
 
         tracing::debug!(added_count = added.len(), "batch added");

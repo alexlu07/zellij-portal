@@ -137,9 +137,9 @@ Filtering re-runs on every edit.
 
 ### Discovery
 
-On open and on a timer, the plugin lists every directory under `scan_paths` —
-via `fd` when available, `fdfind` or `find` otherwise, bounded by `scan_depth`
-and skipping `.git` and `node_modules` internals. Results are ranked by
+The plugin scans `scan_paths` when it opens and when Zellij reports filesystem
+changes. It uses `fd` when available, `fdfind` or `find` otherwise, bounded by
+`scan_depth` and skipping `.git` and `node_modules` internals. Results are ranked by
 **frecency** (how often and how recently you have opened them) and persisted to
 `projects.json` in Zellij's per-plugin cache mount.
 

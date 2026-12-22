@@ -476,6 +476,32 @@ fn row_names(capture: &str) -> Vec<String> {
     names
 }
 
+#[test]
+#[ignore = "e2e: requires tmux + zellij; run via make e2e"]
+fn picker_keeps_directories_from_all_scan_roots() {
+    let w = World::new("scanroots");
+    let config_path = w.config_dir.join("config.kdl");
+    let config = std::fs::read_to_string(&config_path).unwrap().replace(
+        r#"scan_paths "~/Projects""#,
+        r#"scan_paths "~/Projects, ~/Missing, ~/My Documents""#,
+    );
+    std::fs::write(config_path, config).unwrap();
+    std::fs::create_dir_all(w.home.join("My Documents/Programming")).unwrap();
+    w.spawn("w1", "alpha");
+    w.open_plugin("w1");
+    w.key("w1", "Escape");
+    w.key("w1", "n");
+
+    let has_both = |pane: &str| {
+        pane.contains("New Session")
+            && pane.contains("~/Projects/solo")
+            && pane.contains("~/My Documents/Programming")
+    };
+    w.wait_until("w1", "directories from both scan roots", has_both);
+    sleep(SETTLE);
+    assert!(has_both(&w.capture("w1")));
+}
+
 /// The dedup scenario, end to end with eager renames: two directories sharing
 /// a basename become two sessions with minimal qualified names *immediately*
 /// (the bare twin escalates via the CLI, no switch-in required), nothing ever

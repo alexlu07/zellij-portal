@@ -43,7 +43,8 @@ pub trait Storage: Send {
     /// Returns an error if the storage operation fails.
     fn add_project(&mut self, project: &ProjectRecord) -> Result<i64>;
 
-    /// Adds or updates multiple projects in a single operation.
+    /// Adds or updates multiple discovered projects, preserving access history
+    /// for existing paths.
     ///
     /// More efficient than calling [`add_project`] in a loop. Returns the list
     /// of successfully stored projects (may differ from input due to deduplication).

@@ -90,5 +90,6 @@ pub fn sort_by_frecency(records: &mut [ProjectRecord]) {
         score_b
             .partial_cmp(&score_a)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
     });
 }

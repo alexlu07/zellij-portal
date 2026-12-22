@@ -134,8 +134,8 @@ impl PortalWorker {
 
     /// Handles the `AddProjectsBatch` message.
     ///
-    /// Adds or updates multiple projects in a single transaction, then returns
-    /// all projects sorted by frecency.
+    /// Adds or updates a complete scan in a single transaction, then returns
+    /// the discovered projects sorted by frecency.
     fn handle_add_projects_batch(&mut self, projects: Vec<(String, String)>) -> WorkerResponse {
         let now = chrono::Utc::now().timestamp();
         let records: Vec<ProjectRecord> = projects
@@ -317,8 +317,7 @@ impl PortalWorker {
 /// timer fallback un-gates the "loading" frame first, exposing a pathless,
 /// unsorted session list (and delaying name reconciliation until the worker
 /// responds). The plugin calls this at open -- on the main thread, where the
-/// same storage file is mounted -- to prime its state immediately; the worker's
-/// own load responses arrive later and reconcile.
+/// same storage file is mounted -- to prime its state immediately.
 ///
 /// # Errors
 ///
@@ -433,5 +432,44 @@ impl ZellijWorker<'_> for PortalWorker {
                 tracing::debug!(error = %e, "failed to serialize worker response");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_batch_preserves_access_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = JsonStorage::new(dir.path().join("projects.json")).unwrap();
+        let desktop = "~/Desktop/project";
+        let documents = "~/Documents/Programming";
+        let mut accessed = ProjectRecord::new(desktop, "project");
+        accessed.last_accessed = Some(12345);
+        accessed.access_count = 5;
+        storage.add_project(&accessed).unwrap();
+        let mut worker = PortalWorker {
+            storage: Some(Box::new(storage)),
+        };
+
+        let response = worker.handle_message(WorkerMessage::add_projects_batch(vec![
+            (documents.to_string(), "Programming".to_string()),
+            (desktop.to_string(), "project".to_string()),
+        ]));
+        let WorkerResponse::ProjectsBatchAdded { projects, .. } = response else {
+            panic!("unexpected worker response: {response:?}");
+        };
+        assert_eq!(projects.len(), 2);
+        assert_eq!(
+            projects
+                .iter()
+                .find(|project| project.path == desktop)
+                .unwrap()
+                .last_accessed,
+            12345
+        );
+        let stored = worker.get_storage().unwrap().get_project_by_path(desktop);
+        assert_eq!(stored.unwrap(), Some(accessed));
     }
 }
